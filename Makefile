@@ -25,7 +25,7 @@ GOFMT := gofmt
 
 # Pinned tool versions
 SFETCH_VERSION := latest
-GONEAT_VERSION := v0.3.24
+GONEAT_VERSION := v0.6.11
 
 # Release signing configuration
 # Env vars use NAMELENS_NAMELENS_ prefix (ORG_REPO pattern).
@@ -134,7 +134,7 @@ lint: ## Run linters (goneat: golangci-lint, yamllint, actionlint, checkmake)
 		echo "[!!] goneat not found (run 'make bootstrap')"; \
 		exit 1; \
 	fi
-	@goneat assess --categories lint --check --fail-on high --format concise
+	@GOFLAGS="-tags=sysprims_shared" goneat assess --categories lint --check --fail-on high --format concise
 	@echo "Lint complete"
 
 check-prompts: ## Validate AILink prompt formatting and structure
@@ -165,7 +165,7 @@ build: ## Build binary
 
 build-all: ## Build for current OS (CGO required, no cross-compile)
 	@echo "Building for current OS (CGO required)..."
-	@echo "Note: Cross-compilation not supported due to CGO dependency (go-libsql)"
+	@echo "Note: Cross-compilation not supported due to CGO dependency (sysprims)"
 	@mkdir -p bin
 	@CGO_ENABLED=1 $(GOCMD) build -tags sysprims_shared -ldflags="$(LDFLAGS) -s -w" -trimpath -o bin/$(BINARY_NAME) ./cmd/$(BINARY_NAME)
 	@echo "Build complete: bin/$(BINARY_NAME)"
@@ -241,7 +241,7 @@ precommit: ## Pre-commit checks (format, lint, security - fail on CRITICAL)
 		echo "[!!] goneat not found (run 'make bootstrap')"; \
 		exit 1; \
 	fi
-	@goneat format; goneat assess --check --categories format,lint,security --fail-on critical --format concise
+	@goneat format; GOFLAGS="-tags=sysprims_shared" goneat assess --check --categories format,lint,security --fail-on critical --format concise
 	@echo "Pre-commit checks passed"
 
 sync-embedded-config: ## Sync embedded config/schema assets from source of truth
@@ -275,7 +275,7 @@ prepush: verify-embedded-config test-standalone-binary ## Pre-push checks (forma
 		echo "[!!] goneat not found (run 'make bootstrap')"; \
 		exit 1; \
 	fi
-	@goneat format; goneat assess --check --categories format,lint,security --fail-on high --format concise
+	@goneat format; GOFLAGS="-tags=sysprims_shared" goneat assess --check --categories format,lint,security --fail-on high --format concise
 	@echo "Pre-push checks passed"
 
 # pr-final is the strictest local gate before pushing PR updates. Same shape
@@ -289,7 +289,7 @@ pr-final: ## Final PR gate - stricter than prepush; mirrors what CI will reject
 		echo "[!!] goneat not found (run 'make bootstrap')"; \
 		exit 1; \
 	fi
-	@goneat format; goneat assess --check --categories format,lint,security --fail-on medium --format concise
+	@goneat format; GOFLAGS="-tags=sysprims_shared" goneat assess --check --categories format,lint,security --fail-on medium --format concise
 	@$(MAKE) check
 	@echo "PR-final gate passed - safe to push"
 

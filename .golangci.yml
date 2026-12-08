@@ -4,6 +4,7 @@ run:
   tests: true
   build-tags:
     - cgo
+    - sysprims_shared
 linters:
   enable:
     - govet

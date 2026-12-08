@@ -12,14 +12,18 @@ import (
 
 func TestOpenMemoryStore(t *testing.T) {
 	ctx := context.Background()
-	cfg := config.StoreConfig{
-		Driver: "libsql",
-		Path:   ":memory:",
-	}
+	for _, driver := range []string{"sqlite", "libsql", ""} {
+		t.Run("driver_"+driver, func(t *testing.T) {
+			cfg := config.StoreConfig{
+				Driver: driver,
+				Path:   ":memory:",
+			}
 
-	store, err := Open(ctx, cfg)
-	require.NoError(t, err)
-	require.NotNil(t, store)
-	require.Equal(t, "libsql", store.Driver())
-	require.NoError(t, store.Close())
+			s, err := Open(ctx, cfg)
+			require.NoError(t, err)
+			require.NotNil(t, s)
+			require.Equal(t, "sqlite", s.Driver())
+			require.NoError(t, s.Close())
+		})
+	}
 }

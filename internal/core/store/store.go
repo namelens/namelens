@@ -11,12 +11,15 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/tursodatabase/go-libsql"
+	_ "modernc.org/sqlite"
 
 	"github.com/namelens/namelens/internal/config"
 )
 
-const driverLibsql = "libsql"
+const (
+	driverSQLite = "sqlite"
+	driverLibsql = "libsql" // legacy config alias mapped to local sqlite
+)
 
 // Store wraps the database connection for NameLens.
 type Store struct {
@@ -27,8 +30,8 @@ type Store struct {
 // Open initializes a store connection using the provided configuration.
 func Open(ctx context.Context, cfg config.StoreConfig) (*Store, error) {
 	driver := strings.TrimSpace(cfg.Driver)
-	if driver == "" {
-		driver = driverLibsql
+	if driver == "" || driver == driverLibsql {
+		driver = driverSQLite
 	}
 
 	if ctx == nil {
@@ -36,19 +39,19 @@ func Open(ctx context.Context, cfg config.StoreConfig) (*Store, error) {
 	}
 
 	switch driver {
-	case driverLibsql:
-		dsn, err := buildLibsqlDSN(cfg)
+	case driverSQLite:
+		dsn, err := buildSQLiteDSN(cfg)
 		if err != nil {
 			return nil, err
 		}
 
-		db, err := sql.Open(driverLibsql, dsn)
+		db, err := sql.Open(driverSQLite, dsn)
 		if err != nil {
-			return nil, fmt.Errorf("open libsql store: %w", err)
+			return nil, fmt.Errorf("open sqlite store: %w", err)
 		}
 		if err := db.PingContext(ctx); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("ping libsql store: %w", err)
+			return nil, fmt.Errorf("ping sqlite store: %w", err)
 		}
 
 		if err := configureLocalSQLite(ctx, db, dsn, cfg); err != nil {
@@ -78,14 +81,18 @@ func (s *Store) Driver() string {
 	return s.driver
 }
 
-func buildLibsqlDSN(cfg config.StoreConfig) (string, error) {
-	if dsn := strings.TrimSpace(cfg.URL); dsn != "" {
-		return addAuthToken(dsn, cfg.AuthToken)
+func buildSQLiteDSN(cfg config.StoreConfig) (string, error) {
+	if strings.TrimSpace(cfg.URL) != "" {
+		return "", errors.New("remote store url is not supported by the local sqlite driver")
 	}
 
 	path := strings.TrimSpace(cfg.Path)
 	if path == "" {
-		return "", errors.New("store path or url is required")
+		return "", errors.New("store path is required")
+	}
+
+	if strings.HasPrefix(path, "libsql:") {
+		return "", errors.New("remote libsql path is not supported by the local sqlite driver")
 	}
 
 	if path == ":memory:" {
@@ -103,33 +110,10 @@ func buildLibsqlDSN(cfg config.StoreConfig) (string, error) {
 		return path, nil
 	}
 
-	if strings.HasPrefix(path, "libsql:") {
-		return path, nil
-	}
-
 	if err := ensureStoreDir(path); err != nil {
 		return "", err
 	}
 	return "file:" + filepath.Clean(path), nil
-}
-
-func addAuthToken(dsn string, token string) (string, error) {
-	if strings.TrimSpace(token) == "" {
-		return dsn, nil
-	}
-
-	parsed, err := url.Parse(dsn)
-	if err != nil {
-		return "", fmt.Errorf("invalid store url: %w", err)
-	}
-
-	query := parsed.Query()
-	if query.Get("authToken") == "" {
-		query.Set("authToken", token)
-		parsed.RawQuery = query.Encode()
-	}
-
-	return parsed.String(), nil
 }
 
 func extractFilePath(dsn string) (string, error) {

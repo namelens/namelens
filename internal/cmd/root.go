@@ -212,7 +212,7 @@ func setDefaults() {
 	viper.SetDefault("logging.profile", "structured")
 
 	// Store defaults
-	viper.SetDefault("store.driver", "libsql")
+	viper.SetDefault("store.driver", "sqlite")
 	viper.SetDefault("store.path", config.DefaultStorePath())
 	viper.SetDefault("store.url", "")
 	viper.SetDefault("store.auth_token", "")

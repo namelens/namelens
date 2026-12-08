@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	"go.uber.org/zap"
 
 	"github.com/namelens/namelens/internal/api"
@@ -36,10 +35,8 @@ func New(host string, port int) *Server {
 func NewWithAPI(host string, port int, version string, authConfig api.AuthConfig, orchestrator *engine.Orchestrator) *Server {
 	r := chi.NewRouter()
 
-	// Standard chi middleware
-	r.Use(middleware.RealIP)
-
-	// Our custom middleware in correct order (RequestID → Metrics → Logging → Recovery)
+	// Our custom middleware in correct order (RequestID → Metrics → Logging → Recovery).
+	// Do not use chi's deprecated middleware.RealIP (vulnerable to X-Forwarded-For/X-Real-IP spoofing).
 	r.Use(servermw.RequestID)      // 1. Request ID (early for correlation)
 	r.Use(servermw.RequestMetrics) // 2. Metrics (measure everything)
 	r.Use(servermw.ErrorHandler)   // 3. Error handling (after metrics)

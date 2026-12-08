@@ -7,33 +7,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBuildLibsqlDSN(t *testing.T) {
-	t.Run("URLUsesRawValue", func(t *testing.T) {
+func TestBuildSQLiteDSN(t *testing.T) {
+	t.Run("RemoteURLRejected", func(t *testing.T) {
 		cfg := config.StoreConfig{
 			URL:       "libsql://example.turso.io",
 			AuthToken: "token123",
 		}
 
-		dsn, err := buildLibsqlDSN(cfg)
-		require.NoError(t, err)
-		require.Equal(t, "libsql://example.turso.io?authToken=token123", dsn)
+		_, err := buildSQLiteDSN(cfg)
+		require.Error(t, err)
 	})
 
-	t.Run("URLWithExistingQuery", func(t *testing.T) {
+	t.Run("RemoteLibsqlPathRejected", func(t *testing.T) {
 		cfg := config.StoreConfig{
-			URL:       "libsql://example.turso.io?foo=bar",
-			AuthToken: "token123",
+			Path: "libsql://example.turso.io",
 		}
 
-		dsn, err := buildLibsqlDSN(cfg)
-		require.NoError(t, err)
-		require.Equal(t, "libsql://example.turso.io?authToken=token123&foo=bar", dsn)
+		_, err := buildSQLiteDSN(cfg)
+		require.Error(t, err)
 	})
 
 	t.Run("PathWithFilePrefix", func(t *testing.T) {
 		cfg := config.StoreConfig{Path: "file:./namelens.db"}
 
-		dsn, err := buildLibsqlDSN(cfg)
+		dsn, err := buildSQLiteDSN(cfg)
 		require.NoError(t, err)
 		require.Equal(t, "file:./namelens.db", dsn)
 	})
@@ -41,14 +38,14 @@ func TestBuildLibsqlDSN(t *testing.T) {
 	t.Run("PathMissing", func(t *testing.T) {
 		cfg := config.StoreConfig{}
 
-		_, err := buildLibsqlDSN(cfg)
+		_, err := buildSQLiteDSN(cfg)
 		require.Error(t, err)
 	})
 
 	t.Run("MemoryPath", func(t *testing.T) {
 		cfg := config.StoreConfig{Path: ":memory:"}
 
-		dsn, err := buildLibsqlDSN(cfg)
+		dsn, err := buildSQLiteDSN(cfg)
 		require.NoError(t, err)
 		require.Equal(t, ":memory:", dsn)
 	})

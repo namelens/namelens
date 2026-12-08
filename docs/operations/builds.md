@@ -1,17 +1,19 @@
 # Build and Runtime Requirements
 
-NameLens depends on `go-libsql`, which requires CGO and a glibc-based runtime.
+NameLens uses pure-Go SQLite (`modernc.org/sqlite`) for local storage and
+`sysprims` (Rust FFI via CGO) for daemon process discovery, which requires CGO
+and a glibc-based runtime on Linux.
 
 ## Requirements
 
-- **CGO required**: `CGO_ENABLED=1` for builds.
+- **CGO required**: `CGO_ENABLED=1` for builds (for `sysprims` FFI).
 - **glibc required**: Linux builds must run on glibc-based images/distros.
-- **Unsupported**: Alpine/musl (unless you provide a custom libsql build).
+- **Unsupported**: Alpine/musl.
 
 ## Go Build Tags (Important)
 
-NameLens uses Rust FFI libraries (via CGO). To avoid Rust static library symbol
-collisions, builds and tests should use the shared-library mode for sysprims.
+NameLens uses `sysprims` via CGO. Builds and tests should use the shared-library
+mode for `sysprims`.
 
 - **Use the Make targets**: `make test`, `make check`, `make build` (these set
   the correct tags).
