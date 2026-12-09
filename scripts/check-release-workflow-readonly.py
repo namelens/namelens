@@ -13,16 +13,39 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_WF = ROOT / ".github" / "workflows" / "release.yml"
-REQUIRED_VERIFY_LINES = (
+EXPECTED_TAG_IF = "startsWith(github.ref, 'refs/tags/v')"
+
+# Exact canonical active shell lines for the two reviewed verify-signature run steps.
+# Matching the exact closed sequence prevents execution-context bypasses (conditionals,
+# uncalled functions, heredocs, errexit suppression, or extra commands).
+EXPECTED_DECERNOR_INSTALL_LINES = (
+    "set -euo pipefail",
+    'tool_dir="$(mktemp -d "$RUNNER_TEMP/decernor.XXXXXX")"',
     'NAMELENS_NAMELENS_DECERNOR_BIN="$(./scripts/ci-install-decernor.sh "$tool_dir")"',
+    'case "$NAMELENS_NAMELENS_DECERNOR_BIN" in',
+    "*$'\\n'*) echo \"error: Decernor install printed extra stdout\" >&2; exit 1 ;;",
+    "esac",
+    'echo "NAMELENS_NAMELENS_DECERNOR_BIN=$NAMELENS_NAMELENS_DECERNOR_BIN" >>"$GITHUB_ENV"',
+)
+
+EXPECTED_VERIFY_STEP_LINES = (
+    "set -euo pipefail",
+    'test -x "${NAMELENS_NAMELENS_DECERNOR_BIN:?NAMELENS_NAMELENS_DECERNOR_BIN required}"',
     "./scripts/release-restore-tag-ref.sh",
     "NAMELENS_NAMELENS_REQUIRE_TAG=1 ./scripts/release-guard-tag-version.sh",
     "./scripts/verify-pinned-tag.sh",
     "./scripts/release-verify-committed-anchors.sh",
-)
-EXPECTED_TAG_IF = "startsWith(github.ref, 'refs/tags/v')"
-FORBIDDEN_VERIFY_LINE_RE = re.compile(
-    r"(?:^|\s)(?:exit\s+0|return\s+0|set\s+\+e)(?:\s|$)|\|\|\s*(?:true|:)(?:\s|$)"
+    'EXPECTED_OBJECT="$(git rev-parse "refs/tags/$NAMELENS_NAMELENS_RELEASE_TAG")"',
+    'tag_json="$(gh api "repos/namelens/namelens/git/tags/$EXPECTED_OBJECT")"',
+    'jq -e --arg tag "$NAMELENS_NAMELENS_RELEASE_TAG" --arg commit "$(git rev-parse HEAD)" \\',
+    '\'.tag == $tag and .object.type == "commit" and .object.sha == $commit and',
+    '.verification.verified == true and .verification.reason == "valid"\' \\',
+    '<<<"$tag_json" >/dev/null',
+    "{",
+    "printf 'commit=%s\\n' \"$(git rev-parse HEAD)\"",
+    "printf 'tag_object=%s\\n' \"$EXPECTED_OBJECT\"",
+    "printf 'version=%s\\n' \"$(cat VERSION)\"",
+    '} >>"$GITHUB_OUTPUT"',
 )
 
 
@@ -61,7 +84,7 @@ def check_no_continue_on_error(scope: str, obj: dict, errors: list[str]) -> None
         )
 
 
-def active_shell_lines(script: str) -> list[str]:
+def active_shell_lines(script: str) -> tuple[str, ...]:
     lines: list[str] = []
     for raw in script.splitlines():
         stripped = raw.strip()
@@ -70,7 +93,7 @@ def active_shell_lines(script: str) -> list[str]:
         code = re.split(r"\s+#", stripped, maxsplit=1)[0].strip()
         if code:
             lines.append(code)
-    return lines
+    return tuple(lines)
 
 
 def check_workflow(path: pathlib.Path) -> list[str]:
@@ -85,6 +108,14 @@ def check_workflow(path: pathlib.Path) -> list[str]:
         return [f"{path}: root must be a mapping"]
 
     check_permissions("workflow", doc.get("permissions"), errors)
+
+    defaults = doc.get("defaults")
+    if (
+        not isinstance(defaults, dict)
+        or not isinstance(defaults.get("run"), dict)
+        or defaults["run"].get("shell") != "bash"
+    ):
+        errors.append("workflow: defaults.run.shell must be 'bash'")
 
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
@@ -110,32 +141,36 @@ def check_workflow(path: pathlib.Path) -> list[str]:
             steps = []
 
         if job_id == "verify-signature":
-            seen_exact_lines: set[str] = set()
+            if "defaults" in job:
+                errors.append(
+                    "jobs.verify-signature: job-level defaults/shell overrides are forbidden"
+                )
+            run_steps: list[tuple[str, ...]] = []
             for idx, step in enumerate(steps):
                 if not isinstance(step, dict):
+                    errors.append(
+                        f"jobs.verify-signature.steps[{idx}]: must be a mapping"
+                    )
                     continue
                 if "if" in step:
                     errors.append(
                         f"jobs.verify-signature.steps[{idx}]: conditional step skipping is forbidden"
                     )
+                if "shell" in step:
+                    errors.append(
+                        f"jobs.verify-signature.steps[{idx}]: step-level shell override is forbidden"
+                    )
                 run = step.get("run")
                 if isinstance(run, str):
-                    lines = active_shell_lines(run)
-                    if not lines or lines[0] != "set -euo pipefail":
-                        errors.append(
-                            f"jobs.verify-signature.steps[{idx}]: run step must start with 'set -euo pipefail'"
-                        )
-                    for line in lines:
-                        if FORBIDDEN_VERIFY_LINE_RE.search(line):
-                            errors.append(
-                                f"jobs.verify-signature.steps[{idx}]: forbidden bypass/exit construct in {line!r}"
-                            )
-                        seen_exact_lines.add(line)
-            for req in REQUIRED_VERIFY_LINES:
-                if req not in seen_exact_lines:
-                    errors.append(
-                        f"jobs.verify-signature: missing exact verification command {req!r}"
-                    )
+                    run_steps.append(active_shell_lines(run))
+            expected_run_steps = [
+                EXPECTED_DECERNOR_INSTALL_LINES,
+                EXPECTED_VERIFY_STEP_LINES,
+            ]
+            if run_steps != expected_run_steps:
+                errors.append(
+                    "jobs.verify-signature: run steps must match the exact reviewed canonical verification sequence"
+                )
         else:
             needs = job.get("needs")
             needs_list = (

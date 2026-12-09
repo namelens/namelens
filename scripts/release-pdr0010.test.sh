@@ -32,32 +32,8 @@ python3 scripts/check-release-workflow-readonly.py .github/workflows/release.yml
     fail "repo release.yml failed read-only check"
 echo "  [ok] repo release.yml satisfies PDR-0010 read-only posture"
 
-# Construct an isolated valid base workflow and verify it passes BEFORE mutating individual defects.
-cat > "$work/valid-base.yml" << 'YAML'
-name: Release
-permissions:
-  contents: read
-jobs:
-  verify-signature:
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: read
-    steps:
-      - run: |
-          set -euo pipefail
-          NAMELENS_NAMELENS_DECERNOR_BIN="$(./scripts/ci-install-decernor.sh "$tool_dir")"
-          ./scripts/release-restore-tag-ref.sh
-          NAMELENS_NAMELENS_REQUIRE_TAG=1 ./scripts/release-guard-tag-version.sh
-          ./scripts/verify-pinned-tag.sh
-          ./scripts/release-verify-committed-anchors.sh
-  build:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: verify-signature
-    permissions:
-      contents: read
-    steps:
-      - run: echo ok
-YAML
+# Use an isolated copy of the real workflow (verified valid first) and mutate single defects.
+cp .github/workflows/release.yml "$work/valid-base.yml"
 python3 scripts/check-release-workflow-readonly.py "$work/valid-base.yml" > /dev/null ||
     fail "valid base workflow fixture unexpectedly failed"
 
@@ -72,28 +48,37 @@ pathlib.Path(out).write_text(text.replace(old, new, 1), encoding="utf-8")
 PY
 }
 
-mutate_base "contents: read" "contents: write" "$work/write-wf.yml"
-expect_fail_msg "contents: write" "permissions must be exactly" python3 scripts/check-release-workflow-readonly.py "$work/write-wf.yml"
+mutate_base $'\npermissions:\n  contents: read' $'\npermissions:\n  contents: write' "$work/write-wf.yml"
+expect_fail_msg "extra write permission" "permissions must be exactly" python3 scripts/check-release-workflow-readonly.py "$work/write-wf.yml"
 
-mutate_base "      - run: |" $'      - continue-on-error: ${{ true }}\n        run: |' "$work/expr-continue.yml"
+mutate_base "shell: bash" "shell: sh" "$work/bad-shell.yml"
+expect_fail_msg "non-bash workflow shell" "defaults.run.shell must be 'bash'" python3 scripts/check-release-workflow-readonly.py "$work/bad-shell.yml"
+
+mutate_base "        id: verify" $'        id: verify\n        shell: sh' "$work/step-shell.yml"
+expect_fail_msg "verify-signature step shell override" "step-level shell override is forbidden" python3 scripts/check-release-workflow-readonly.py "$work/step-shell.yml"
+
+mutate_base "        id: verify" $'        id: verify\n        continue-on-error: ${{ true }}' "$work/expr-continue.yml"
 expect_fail_msg "expression continue-on-error" "continue-on-error must be absent or literal false" python3 scripts/check-release-workflow-readonly.py "$work/expr-continue.yml"
 
-mutate_base "      - run: |" $'      - if: false\n        run: |' "$work/skip-step.yml"
+mutate_base "        id: verify" $'        id: verify\n        if: false' "$work/skip-step.yml"
 expect_fail_msg "conditionally skipped verify step" "conditional step skipping is forbidden" python3 scripts/check-release-workflow-readonly.py "$work/skip-step.yml"
 
-mutate_base "./scripts/verify-pinned-tag.sh" "echo ./scripts/verify-pinned-tag.sh" "$work/echo-verify.yml"
-expect_fail_msg "inert echoed verify marker" "missing exact verification command" python3 scripts/check-release-workflow-readonly.py "$work/echo-verify.yml"
+mutate_base "./scripts/verify-pinned-tag.sh" "if false; then ./scripts/verify-pinned-tag.sh; fi" "$work/false-cond.yml"
+expect_fail_msg "verify inside false conditional" "exact reviewed canonical verification sequence" python3 scripts/check-release-workflow-readonly.py "$work/false-cond.yml"
 
-mutate_base "./scripts/verify-pinned-tag.sh" $'exit 0\n          ./scripts/verify-pinned-tag.sh' "$work/unreachable-verify.yml"
-expect_fail_msg "unreachable verify after exit 0" "forbidden bypass/exit construct" python3 scripts/check-release-workflow-readonly.py "$work/unreachable-verify.yml"
+mutate_base "./scripts/verify-pinned-tag.sh" $'uncalled() {\n            ./scripts/verify-pinned-tag.sh\n          }' "$work/uncalled-fn.yml"
+expect_fail_msg "verify inside uncalled function" "exact reviewed canonical verification sequence" python3 scripts/check-release-workflow-readonly.py "$work/uncalled-fn.yml"
 
-mutate_base "./scripts/verify-pinned-tag.sh" "./scripts/verify-pinned-tag.sh || true" "$work/ignored-failure.yml"
-expect_fail_msg "ignored verify failure with || true" "forbidden bypass/exit construct" python3 scripts/check-release-workflow-readonly.py "$work/ignored-failure.yml"
+mutate_base "./scripts/verify-pinned-tag.sh" $'cat <<\'EOF\' >/dev/null\n          ./scripts/verify-pinned-tag.sh\n          EOF' "$work/heredoc-verify.yml"
+expect_fail_msg "verify inside heredoc" "exact reviewed canonical verification sequence" python3 scripts/check-release-workflow-readonly.py "$work/heredoc-verify.yml"
 
-mutate_base "./scripts/verify-pinned-tag.sh" "# ./scripts/verify-pinned-tag.sh" "$work/commented-verify.yml"
-expect_fail_msg "commented-out verify command" "missing exact verification command" python3 scripts/check-release-workflow-readonly.py "$work/commented-verify.yml"
+mutate_base "./scripts/verify-pinned-tag.sh" $'exit 0;\n          ./scripts/verify-pinned-tag.sh' "$work/exit0-punct.yml"
+expect_fail_msg "unreachable verify after exit 0;" "exact reviewed canonical verification sequence" python3 scripts/check-release-workflow-readonly.py "$work/exit0-punct.yml"
 
-mutate_base $'  build:\n    if: startsWith(github.ref, \'refs/tags/v\')' $'  build:\n    if: "!success()"' "$work/negated-success.yml"
+mutate_base "./scripts/verify-pinned-tag.sh" $'set +o errexit\n          ./scripts/verify-pinned-tag.sh' "$work/errexit-off.yml"
+expect_fail_msg "set +o errexit before verify" "exact reviewed canonical verification sequence" python3 scripts/check-release-workflow-readonly.py "$work/errexit-off.yml"
+
+mutate_base $'  build-linux:\n    if: startsWith(github.ref, \'refs/tags/v\')' $'  build-linux:\n    if: "!success()"' "$work/negated-success.yml"
 expect_fail_msg "build job with !success() condition" "if condition must be" python3 scripts/check-release-workflow-readonly.py "$work/negated-success.yml"
 
 echo "=== 2. verify-checksums.sh exact declared package coverage ==="
