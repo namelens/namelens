@@ -171,6 +171,37 @@ func TestSanitizeGenerateCandidates(t *testing.T) {
 		require.Equal(t, "xYz.sh", parsed.TopRecommendations[1].Domain)
 	})
 
+	t.Run("RejectsCaseAliasItemAndEnvelopeKeys", func(t *testing.T) {
+		raw := json.RawMessage(`{
+			"candidates": [
+				{"name": "good"},
+				{"name": "sneaky", "Name": "bad slug"}
+			],
+			"CANDIDATES": [{"name": "bypassed slug"}],
+			"top_recommendations": [
+				{"name": "good", "why": "clean"},
+				{"name": "good", "Name": "bad slug", "why": "alias bypass"}
+			],
+			"TOP_RECOMMENDATIONS": [{"name": "bypassed rec"}]
+		}`)
+
+		out, dropped, err := sanitizeGenerateCandidates(raw, "ailink/v0/name-alternatives-response")
+		require.NoError(t, err)
+		require.Equal(t, []string{"<malformed>", "<malformed>"}, dropped)
+
+		var parsed generateNameAlternativesResult
+		require.NoError(t, json.Unmarshal(out, &parsed))
+		require.Len(t, parsed.Candidates, 1)
+		require.Equal(t, "good", parsed.Candidates[0].Name)
+		require.Len(t, parsed.TopRecommendations, 1)
+		require.Equal(t, "good", parsed.TopRecommendations[0].Name)
+
+		var rawMap map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(out, &rawMap))
+		require.NotContains(t, rawMap, "CANDIDATES")
+		require.NotContains(t, rawMap, "TOP_RECOMMENDATIONS")
+	})
+
 	t.Run("PreservesRawWhenAllValid", func(t *testing.T) {
 		raw := json.RawMessage(`{"candidates":[{"name":"inferprims"}]}`)
 		out, dropped, err := sanitizeGenerateCandidates(raw, "ailink/v0/name-alternatives-response")

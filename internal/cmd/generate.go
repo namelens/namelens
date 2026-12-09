@@ -245,6 +245,11 @@ func extractJSONObjectStringField(raw json.RawMessage, field string) (string, bo
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return "", false
 	}
+	for k := range obj {
+		if k != field && strings.EqualFold(k, field) {
+			return "", false
+		}
+	}
 	valRaw, ok := obj[field]
 	if !ok {
 		return "", false
@@ -256,6 +261,20 @@ func extractJSONObjectStringField(raw json.RawMessage, field string) (string, bo
 	return val, true
 }
 
+func stripEnvelopeCaseAliases(envelope map[string]json.RawMessage, canonicalKeys ...string) bool {
+	modified := false
+	for k := range envelope {
+		for _, canonical := range canonicalKeys {
+			if k != canonical && strings.EqualFold(k, canonical) {
+				delete(envelope, k)
+				modified = true
+				break
+			}
+		}
+	}
+	return modified
+}
+
 // sanitizeGenerateCandidates filters out candidates whose name fails NameLens's
 // schema-appropriate validation and synchronizes top_recommendations against the
 // surviving candidates. Returns an error if a non-empty candidates array becomes
@@ -265,8 +284,15 @@ func sanitizeGenerateCandidates(raw json.RawMessage, schemaRef string) (json.Raw
 	if err := json.Unmarshal(raw, &envelope); err != nil || envelope == nil {
 		return raw, nil, nil
 	}
+	aliasStripped := stripEnvelopeCaseAliases(envelope, "candidates", "top_recommendations")
 	candRaw, hasCandidates := envelope["candidates"]
 	if !hasCandidates {
+		if aliasStripped {
+			out, err := json.MarshalIndent(envelope, "", "  ")
+			if err == nil {
+				return out, nil, nil
+			}
+		}
 		return raw, nil, nil
 	}
 
@@ -350,7 +376,7 @@ func sanitizeGenerateCandidates(raw json.RawMessage, schemaRef string) (json.Raw
 		}
 	}
 
-	if !candsModified && !topsModified {
+	if !candsModified && !topsModified && !aliasStripped {
 		return raw, nil, nil
 	}
 
