@@ -48,7 +48,7 @@ def validate_safe_asset_name(name: object, idx: int) -> str:
     return name
 
 
-def validate_repo_path(name: str, repo_path: object) -> None:
+def validate_repo_path(name: str, role: str, repo_path: object) -> None:
     if not isinstance(repo_path, str) or not repo_path:
         fail(f"asset {name} repo_path must be a non-empty string")
     if (
@@ -59,6 +59,10 @@ def validate_repo_path(name: str, repo_path: object) -> None:
             f"asset {name} repo_path must be repository-relative without traversal: {repo_path!r}"
         )
     if "{tag}" in repo_path:
+        if role != "notes":
+            fail(
+                f"asset {name} ({role}) repo_path must not contain {{tag}} placeholder: {repo_path!r}"
+            )
         expanded = repo_path.replace("{tag}", "v0.0.0")
         if "{" in expanded or "}" in expanded:
             fail(f"asset {name} repo_path has unsupported placeholder: {repo_path!r}")
@@ -79,8 +83,8 @@ def load_declaration(path: pathlib.Path) -> dict:
         fail(f"invalid JSON in {path}: {exc}")
     if not isinstance(data, dict):
         fail("declaration root must be an object")
-    if data.get("schema_version") != 1:
-        fail("declaration schema_version must be 1")
+    if type(data.get("schema_version")) is not int or data.get("schema_version") != 1:
+        fail("declaration schema_version must be integer 1")
     if data.get("format") != "namelens-release-assets-v1":
         fail("declaration format must be namelens-release-assets-v1")
     if data.get("repository") != "namelens/namelens":
@@ -135,13 +139,15 @@ def load_declaration(path: pathlib.Path) -> dict:
         seen.add(name)
         if role not in VALID_ROLES:
             fail(f"asset {name} has invalid role: {role!r}")
-        if disposition not in VALID_DISPOSITIONS:
-            fail(f"asset {name} has invalid disposition: {disposition!r}")
-        if multiplicity != 1:
-            fail(f"asset {name} multiplicity must be 1")
+        if disposition != "required":
+            fail(f"asset {name} ({role}) must have disposition 'required'")
+        if type(multiplicity) is not int or multiplicity != 1:
+            fail(f"asset {name} multiplicity must be integer 1")
+        if role != "notes" and "{tag}" in name:
+            fail(f"asset {name} ({role}) name must not contain {{tag}} placeholder")
 
         if "repo_path" in item:
-            validate_repo_path(name, item["repo_path"])
+            validate_repo_path(name, role, item["repo_path"])
 
         if role == "manifest":
             alg = item.get("algorithm")

@@ -71,6 +71,47 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps(d))
 PY
 expect_fail "missing signature assets" python3 scripts/release-assets.py --declaration "$work/no-sigs.json"
 
+# Negative control: optional provenance asset
+python3 - "$work/optional-anchor.json" << 'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path("config/release/release-assets.json").read_text())
+for a in d["assets"]:
+    if a.get("role") == "anchor":
+        a["disposition"] = "optional"
+        break
+pathlib.Path(sys.argv[1]).write_text(json.dumps(d))
+PY
+expect_fail "optional anchor disposition" python3 scripts/release-assets.py --declaration "$work/optional-anchor.json"
+
+# Negative control: templated identity repo_path
+python3 - "$work/templated-pubkey.json" << 'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path("config/release/release-assets.json").read_text())
+for a in d["assets"]:
+    if a.get("role") == "public-key":
+        a["repo_path"] = "docs/security/nonexistent-{tag}.pub"
+        break
+pathlib.Path(sys.argv[1]).write_text(json.dumps(d))
+PY
+expect_fail "templated public-key repo_path" python3 scripts/release-assets.py --declaration "$work/templated-pubkey.json"
+
+# Negative control: boolean schema_version / multiplicity
+python3 - "$work/bool-schema.json" << 'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path("config/release/release-assets.json").read_text())
+d["schema_version"] = True
+pathlib.Path(sys.argv[1]).write_text(json.dumps(d))
+PY
+expect_fail "boolean schema_version" python3 scripts/release-assets.py --declaration "$work/bool-schema.json"
+
+python3 - "$work/bool-mult.json" << 'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path("config/release/release-assets.json").read_text())
+d["assets"][0]["multiplicity"] = True
+pathlib.Path(sys.argv[1]).write_text(json.dumps(d))
+PY
+expect_fail "boolean multiplicity" python3 scripts/release-assets.py --declaration "$work/bool-mult.json"
+
 echo "=== 2. check-workflow-action-pins.py ==="
 python3 scripts/check-workflow-action-pins.py .github/workflows > /dev/null || fail "repo workflows failed pin check"
 echo "  [ok] repo workflows pinned"
