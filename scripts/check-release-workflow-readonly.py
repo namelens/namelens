@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import pathlib
-import re
 import shutil
 import subprocess
 import sys
@@ -15,37 +14,37 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_WF = ROOT / ".github" / "workflows" / "release.yml"
 EXPECTED_TAG_IF = "startsWith(github.ref, 'refs/tags/v')"
 
-# Exact canonical active shell lines for the two reviewed verify-signature run steps.
-# Matching the exact closed sequence prevents execution-context bypasses (conditionals,
-# uncalled functions, heredocs, errexit suppression, or extra commands).
-EXPECTED_DECERNOR_INSTALL_LINES = (
-    "set -euo pipefail",
-    'tool_dir="$(mktemp -d "$RUNNER_TEMP/decernor.XXXXXX")"',
-    'NAMELENS_NAMELENS_DECERNOR_BIN="$(./scripts/ci-install-decernor.sh "$tool_dir")"',
-    'case "$NAMELENS_NAMELENS_DECERNOR_BIN" in',
-    "*$'\\n'*) echo \"error: Decernor install printed extra stdout\" >&2; exit 1 ;;",
-    "esac",
-    'echo "NAMELENS_NAMELENS_DECERNOR_BIN=$NAMELENS_NAMELENS_DECERNOR_BIN" >>"$GITHUB_ENV"',
+# Exact raw decoded `run` scalars for the two reviewed verify-signature steps.
+# Comparing raw strings with zero normalization (no splitlines(), no comment
+# stripping, no whitespace folding) guarantees exact execution semantics.
+EXPECTED_DECERNOR_INSTALL_SCRIPT = (
+    "set -euo pipefail\n"
+    'tool_dir="$(mktemp -d "$RUNNER_TEMP/decernor.XXXXXX")"\n'
+    'NAMELENS_NAMELENS_DECERNOR_BIN="$(./scripts/ci-install-decernor.sh "$tool_dir")"\n'
+    'case "$NAMELENS_NAMELENS_DECERNOR_BIN" in\n'
+    "  *$'\\n'*) echo \"error: Decernor install printed extra stdout\" >&2; exit 1 ;;\n"
+    "esac\n"
+    'echo "NAMELENS_NAMELENS_DECERNOR_BIN=$NAMELENS_NAMELENS_DECERNOR_BIN" >>"$GITHUB_ENV"\n'
 )
 
-EXPECTED_VERIFY_STEP_LINES = (
-    "set -euo pipefail",
-    'test -x "${NAMELENS_NAMELENS_DECERNOR_BIN:?NAMELENS_NAMELENS_DECERNOR_BIN required}"',
-    "./scripts/release-restore-tag-ref.sh",
-    "NAMELENS_NAMELENS_REQUIRE_TAG=1 ./scripts/release-guard-tag-version.sh",
-    "./scripts/verify-pinned-tag.sh",
-    "./scripts/release-verify-committed-anchors.sh",
-    'EXPECTED_OBJECT="$(git rev-parse "refs/tags/$NAMELENS_NAMELENS_RELEASE_TAG")"',
-    'tag_json="$(gh api "repos/namelens/namelens/git/tags/$EXPECTED_OBJECT")"',
-    'jq -e --arg tag "$NAMELENS_NAMELENS_RELEASE_TAG" --arg commit "$(git rev-parse HEAD)" \\',
-    '\'.tag == $tag and .object.type == "commit" and .object.sha == $commit and',
-    '.verification.verified == true and .verification.reason == "valid"\' \\',
-    '<<<"$tag_json" >/dev/null',
-    "{",
-    "printf 'commit=%s\\n' \"$(git rev-parse HEAD)\"",
-    "printf 'tag_object=%s\\n' \"$EXPECTED_OBJECT\"",
-    "printf 'version=%s\\n' \"$(cat VERSION)\"",
-    '} >>"$GITHUB_OUTPUT"',
+EXPECTED_VERIFY_SCRIPT = (
+    "set -euo pipefail\n"
+    'test -x "${NAMELENS_NAMELENS_DECERNOR_BIN:?NAMELENS_NAMELENS_DECERNOR_BIN required}"\n'
+    "./scripts/release-restore-tag-ref.sh\n"
+    "NAMELENS_NAMELENS_REQUIRE_TAG=1 ./scripts/release-guard-tag-version.sh\n"
+    "./scripts/verify-pinned-tag.sh\n"
+    "./scripts/release-verify-committed-anchors.sh\n"
+    'EXPECTED_OBJECT="$(git rev-parse "refs/tags/$NAMELENS_NAMELENS_RELEASE_TAG")"\n'
+    'tag_json="$(gh api "repos/namelens/namelens/git/tags/$EXPECTED_OBJECT")"\n'
+    'jq -e --arg tag "$NAMELENS_NAMELENS_RELEASE_TAG" --arg commit "$(git rev-parse HEAD)" \\\n'
+    '  \'.tag == $tag and .object.type == "commit" and .object.sha == $commit and\n'
+    '   .verification.verified == true and .verification.reason == "valid"\' \\\n'
+    '  <<<"$tag_json" >/dev/null\n'
+    "{\n"
+    "  printf 'commit=%s\\n' \"$(git rev-parse HEAD)\"\n"
+    "  printf 'tag_object=%s\\n' \"$EXPECTED_OBJECT\"\n"
+    "  printf 'version=%s\\n' \"$(cat VERSION)\"\n"
+    '} >>"$GITHUB_OUTPUT"\n'
 )
 
 
@@ -82,18 +81,6 @@ def check_no_continue_on_error(scope: str, obj: dict, errors: list[str]) -> None
         errors.append(
             f"{scope}: continue-on-error must be absent or literal false, got {obj['continue-on-error']!r}"
         )
-
-
-def active_shell_lines(script: str) -> tuple[str, ...]:
-    lines: list[str] = []
-    for raw in script.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        code = re.split(r"\s+#", stripped, maxsplit=1)[0].strip()
-        if code:
-            lines.append(code)
-    return tuple(lines)
 
 
 def check_workflow(path: pathlib.Path) -> list[str]:
@@ -145,7 +132,7 @@ def check_workflow(path: pathlib.Path) -> list[str]:
                 errors.append(
                     "jobs.verify-signature: job-level defaults/shell overrides are forbidden"
                 )
-            run_steps: list[tuple[str, ...]] = []
+            run_scripts: list[str] = []
             for idx, step in enumerate(steps):
                 if not isinstance(step, dict):
                     errors.append(
@@ -162,12 +149,12 @@ def check_workflow(path: pathlib.Path) -> list[str]:
                     )
                 run = step.get("run")
                 if isinstance(run, str):
-                    run_steps.append(active_shell_lines(run))
-            expected_run_steps = [
-                EXPECTED_DECERNOR_INSTALL_LINES,
-                EXPECTED_VERIFY_STEP_LINES,
+                    run_scripts.append(run)
+            expected_scripts = [
+                EXPECTED_DECERNOR_INSTALL_SCRIPT,
+                EXPECTED_VERIFY_SCRIPT,
             ]
-            if run_steps != expected_run_steps:
+            if run_scripts != expected_scripts:
                 errors.append(
                     "jobs.verify-signature: run steps must match the exact reviewed canonical verification sequence"
                 )
@@ -194,7 +181,7 @@ def check_workflow(path: pathlib.Path) -> list[str]:
                 )
             run = step.get("run")
             if isinstance(run, str):
-                lowered = "\n".join(active_shell_lines(run)).lower()
+                lowered = run.lower()
                 for forbidden in (
                     "gh release create",
                     "gh release upload",

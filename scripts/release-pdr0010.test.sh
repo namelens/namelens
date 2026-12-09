@@ -81,6 +81,27 @@ expect_fail_msg "set +o errexit before verify" "exact reviewed canonical verific
 mutate_base $'  build-linux:\n    if: startsWith(github.ref, \'refs/tags/v\')' $'  build-linux:\n    if: "!success()"' "$work/negated-success.yml"
 expect_fail_msg "build job with !success() condition" "if condition must be" python3 scripts/check-release-workflow-readonly.py "$work/negated-success.yml"
 
+# Negative controls for quote-embedded comment insertions and non-LF line separators
+mutate_base ".verification.verified == true" $'# \' || true\n             .verification.verified == true' "$work/quote-line-comment.yml"
+expect_fail_msg "comment-looking line inside open jq quote" "exact reviewed canonical verification sequence" python3 scripts/check-release-workflow-readonly.py "$work/quote-line-comment.yml"
+
+mutate_base ".verification.verified == true" ".verification.verified == true # ' || true" "$work/quote-inline-comment.yml"
+expect_fail_msg "inline comment fragment inside open jq quote" "exact reviewed canonical verification sequence" python3 scripts/check-release-workflow-readonly.py "$work/quote-inline-comment.yml"
+
+python3 - "$work/valid-base.yml" "$work/non-lf-sep.yml" << 'PY'
+import json, pathlib, subprocess, sys
+doc = json.loads(subprocess.check_output(["yq", "-o=json", ".", sys.argv[1]], text=True))
+for step in doc["jobs"]["verify-signature"]["steps"]:
+    if isinstance(step.get("run"), str) and "./scripts/verify-pinned-tag.sh" in step["run"]:
+        step["run"] = step["run"].replace(
+            "\n./scripts/verify-pinned-tag.sh",
+            "\n# bypassed\u2028./scripts/verify-pinned-tag.sh",
+            1,
+        )
+pathlib.Path(sys.argv[2]).write_text(json.dumps(doc), encoding="utf-8")
+PY
+expect_fail_msg "non-LF Unicode line separator inside bash comment" "exact reviewed canonical verification sequence" python3 scripts/check-release-workflow-readonly.py "$work/non-lf-sep.yml"
+
 echo "=== 2. verify-checksums.sh exact declared package coverage ==="
 mkdir -p "$work/partial"
 echo "a" > "$work/partial/namelens-linux-amd64"
