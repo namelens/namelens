@@ -1,14 +1,19 @@
 # Exclude local secrets, state, VCS metadata, and build outputs from Docker build context.
+# Note: Docker .dockerignore matches patterns relative to context root unless prefixed with **/.
 .git
 .gitignore
-.env
-.env.*
-!.env.example
-*.db
-*.db-shm
-*.db-wal
-*.sqlite
-*.sqlite3
+**/.env
+**/.env.*
+!deploy/.env.example
+!**/.env.example
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.sqlite
+**/*.sqlite*
+**/AGENTS.local.md
+.plans/
+**/.plans/
 bin/
 dist/
 sbom/
@@ -18,5 +23,5 @@ coverage*
 docs/
 planning/
 test/
-*.log
-*.out
+**/*.log
+**/*.out
