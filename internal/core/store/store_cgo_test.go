@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/namelens/namelens/internal/config"
@@ -72,4 +73,95 @@ func TestOpenUppercaseFileURIRemainsReadOnly(t *testing.T) {
 
 	_, err = ro.DB.ExecContext(ctx, "INSERT INTO t (id) VALUES (1)")
 	require.Error(t, err, "expected write to fail on read-only FILE: URI")
+}
+
+func TestConcurrentOpenAndMigrate(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
+
+	const workers = 10
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := Open(ctx, config.StoreConfig{
+				Driver: "sqlite",
+				Path:   dbPath,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer func() { _ = s.Close() }()
+
+			if err := s.Migrate(ctx); err != nil {
+				errs <- err
+				return
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err, "concurrent Open+Migrate must not fail with SQLITE_BUSY / 261")
+	}
+}
+
+func TestConcurrentLegacyMigrateAddsMessageColumn(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Seed a legacy check_cache table without the message column.
+	seed, err := Open(ctx, config.StoreConfig{Driver: "sqlite", Path: dbPath})
+	require.NoError(t, err)
+	_, err = seed.DB.ExecContext(ctx, `CREATE TABLE check_cache (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		check_type TEXT NOT NULL,
+		tld TEXT,
+		available INTEGER,
+		status_code INTEGER,
+		extra_data TEXT,
+		checked_at INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL,
+		UNIQUE(name, check_type, tld)
+	);`)
+	require.NoError(t, err)
+	require.NoError(t, seed.Close())
+
+	const workers = 10
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := Open(ctx, config.StoreConfig{Driver: "sqlite", Path: dbPath})
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer func() { _ = s.Close() }()
+			if err := s.Migrate(ctx); err != nil {
+				errs <- err
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err, "concurrent legacy Migrate must not fail on duplicate column or SQLITE_BUSY")
+	}
+
+	verify, err := Open(ctx, config.StoreConfig{Driver: "sqlite", Path: dbPath})
+	require.NoError(t, err)
+	defer func() { _ = verify.Close() }()
+	exists, err := verify.hasColumn(ctx, "check_cache", "message")
+	require.NoError(t, err)
+	require.True(t, exists)
 }
