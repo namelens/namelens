@@ -60,45 +60,82 @@ Standard checklist for NameLens releases to ensure consistency and quality.
 - [ ] Push commits: `git push origin main`
 - [ ] Push tag: `git push origin vX.Y.Z`
 
-### CI Build (Automatic)
+### CI Build (Read-Only, Automatic)
 
-When you push a tag, CI automatically:
+When you push a signed annotated tag `vX.Y.Z`, `.github/workflows/release.yml`
+runs strictly with `permissions: contents: read`:
 
-1. Validates VERSION matches tag
-2. Builds CGO-enabled binaries on native runners:
-   - `ubuntu-latest-x64-s` for linux-amd64
-   - `ubuntu-latest-arm64-s` for linux-arm64
-   - `macos-latest` for darwin-arm64
-3. Creates a **draft** GitHub Release with binaries
+1. Verifies the signed annotated tag against committed public pins and anchors
+   (`docs/security/`, `keys/`, `config/release/`).
+2. Builds CGO-enabled binaries on native runners bound to the verified commit
+   and tag object:
+   - `ubuntu-latest-x64-s` for `linux-amd64`
+   - `ubuntu-latest-arm64-s` for `linux-arm64`
+   - `macos-latest` for `darwin-arm64`
+3. Uploads the 3 binaries as GitHub Actions workflow artifacts (30-day
+   retention). CI **never** creates or publishes a GitHub Release.
 
-Note: The release remains in draft until `make release-upload` publishes it.
+### Release Artifacts, Signing & Staged Publication (Maintainer-Only)
 
-### Release Artifacts & Signing (Manual)
-
-Follow the Fulmen "manifest-only" provenance pattern:
-
-- Download CI-built artifacts
-- Generate SHA256 + SHA512 manifests
-- Sign manifests with minisign (primary) and optionally PGP
-- Upload provenance assets (never re-upload binaries)
+Follow the staged pre-publish verification workflow (see
+`docs/security/decisions/PDR-0008-PDR-0010-release-conformance.md`):
 
 #### Environment Variables
 
-All env vars use the `NAMELENS_NAMELENS_` prefix (org_repo pattern to avoid
-conflicts with other namelens org repos):
+All env vars use the `NAMELENS_NAMELENS_` prefix (explicit inputs — no fallback
+to `VERSION`, and generic `RELEASE_TAG` is rejected):
 
 ```bash
-# Required for all signing operations
-export NAMELENS_NAMELENS_RELEASE_TAG=v<version>                    # e.g., v0.1.0 (include 'v' prefix)
+# Required explicit tag (include 'v' prefix)
+export NAMELENS_NAMELENS_RELEASE_TAG=v<version>
 
-# Minisign (required)
-export NAMELENS_NAMELENS_MINISIGN_KEY=/path/to/namelens.key       # secret key for signing
-export NAMELENS_NAMELENS_MINISIGN_PUB=/path/to/namelens.pub       # public key for export
+# Designated anchor checker (absolute path, regular executable >= 0.1.9)
+export NAMELENS_NAMELENS_DECERNOR_BIN="$HOME/.local/bin/decernor"
 
-# PGP (optional)
-export NAMELENS_NAMELENS_PGP_KEY_ID="security@3leaps.net"          # may be email, fingerprint, or subkey
-export NAMELENS_NAMELENS_GPG_HOMEDIR=/path/to/gnupg-3leaps         # required if PGP_KEY_ID is set
+# Minisign + PGP signing (both required)
+export NAMELENS_NAMELENS_MINISIGN_KEY=/path/to/namelens-release-signing.key
+export NAMELENS_NAMELENS_PGP_KEY_ID="DAB70DD758911B26BB45A08C3B75AC591449DEBE!"
+export NAMELENS_NAMELENS_GPG_HOMEDIR=/path/to/gnupg
+
+# External ceremony evidence paths
+export NAMELENS_NAMELENS_RELEASE_ANCHOR_FILE=/path/to/evidence/v<version>.anchor
+export NAMELENS_NAMELENS_PREPUBLISH_RECORD=/path/to/evidence/v<version>.prepublish.json
 ```
+
+#### Staged Ceremony Sequence
+
+1. Verify tag guard and record ceremony anchor:
+   ```bash
+   make release-guard-tag-version
+   make release-record-anchor
+   ```
+2. Locate verified CI workflow run and download the 3 native binaries:
+   ```bash
+   eval "$(make -s release-find-run)"
+   make release-clean release-download
+   ```
+3. Generate and verify checksums for declared package assets, sign manifests,
+   stage committed public keys/anchors from the tagged commit, and verify:
+   ```bash
+   make release-checksums release-verify-checksums
+   make release-sign
+   make release-export-keys release-verify-keys release-verify-signatures
+   make release-notes
+   ```
+4. Create the draft release and upload declared provenance (stays draft):
+   ```bash
+   make release-create-draft
+   make release-upload-provenance
+   ```
+5. Byte-verify the remote draft against `dist/release/`, write the pre-publish
+   verification record, and promote to published:
+   ```bash
+   make release-publish
+   ```
+6. Clean-room post-publish verification:
+   ```bash
+   make release-stage-published
+   ```
 
 #### Signing Workflow
 
