@@ -187,20 +187,22 @@ func normalizeWhoisPatterns(cfg WhoisFallbackConfig) WhoisPatterns {
 
 func interpretWhois(body string, patterns WhoisPatterns) (core.Availability, string) {
 	lower := strings.ToLower(body)
-	for _, pattern := range patterns.Available {
-		if pattern == "" {
-			continue
-		}
-		if strings.Contains(lower, strings.ToLower(pattern)) {
-			return core.AvailabilityAvailable, "whois not found"
-		}
-	}
+	// Check registration/taken markers first so conflicting registrant text
+	// containing "not found" cannot falsely classify a registered domain as available.
 	for _, pattern := range patterns.Taken {
 		if pattern == "" {
 			continue
 		}
 		if strings.Contains(lower, strings.ToLower(pattern)) {
 			return core.AvailabilityTaken, "whois found"
+		}
+	}
+	for _, pattern := range patterns.Available {
+		if pattern == "" {
+			continue
+		}
+		if strings.Contains(lower, strings.ToLower(pattern)) {
+			return core.AvailabilityAvailable, "whois not found"
 		}
 	}
 	return core.AvailabilityUnknown, "whois ambiguous"

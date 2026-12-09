@@ -188,10 +188,10 @@ func (d *DomainChecker) Check(ctx context.Context, name string) (*core.CheckResu
 
 		if reqErr != nil {
 			if isNotFound(reqErr) || statusCode == 404 {
-				// An RDAP aggregator/redirector (rdap.org, rdap.net) returning 404
-				// without redirecting to an authoritative registry means it lacks a
-				// bootstrap entry for that TLD — never treat that as available.
-				if isRDAPAggregator(serverBase) && !didRedirectOffAggregator(resp, serverBase) {
+				// Never treat a 404 served by an RDAP aggregator/redirector
+				// (rdap.org, rdap.net) as available — whether we started at an
+				// aggregator without redirecting off it or redirected onto one.
+				if isAggregator404(resp, serverBase, server) {
 					lastResult = d.result(name, tld, core.AvailabilityUnknown, statusCode, "rdap aggregator returned 404 without authoritative redirect", nil, requestedAt, d.now(), rdapSource, server)
 					continue
 				}
@@ -432,39 +432,57 @@ func isNotFound(err error) bool {
 	return clientErr.Type == rdap.ObjectDoesNotExist
 }
 
-func isRDAPAggregator(serverBase string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(serverBase))
+func canonicalHostname(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
-		return false
+		return ""
 	}
-	host := strings.ToLower(parsed.Hostname())
+	return strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
+}
+
+func isRDAPAggregator(rawURL string) bool {
+	host := canonicalHostname(rawURL)
 	return host == "rdap.org" || host == "www.rdap.org" || host == "rdap.net" || host == "www.rdap.net"
 }
 
-func didRedirectOffAggregator(resp *rdap.Response, serverBase string) bool {
-	if resp == nil || len(resp.HTTP) == 0 {
-		return false
+// isAggregator404 reports whether a 404 response came from an RDAP aggregator
+// rather than an authoritative registry (either started at an aggregator without
+// redirecting to a non-aggregator, or ended at an aggregator responder).
+func isAggregator404(resp *rdap.Response, serverBase, finalServer string) bool {
+	if isRDAPAggregator(finalServer) {
+		return true
 	}
-	origURL, err := url.Parse(strings.TrimSpace(serverBase))
-	if err != nil {
-		return false
-	}
-	origHost := strings.ToLower(origURL.Hostname())
-	for _, entry := range resp.HTTP {
-		if entry == nil {
-			continue
-		}
-		finalURL := entry.URL
-		if entry.Response != nil && entry.Response.Request != nil && entry.Response.Request.URL != nil {
-			finalURL = entry.Response.Request.URL.String()
-		}
-		if parsed, err := url.Parse(finalURL); err == nil {
-			if h := strings.ToLower(parsed.Hostname()); h != "" && h != origHost && !isRDAPAggregator(finalURL) {
-				return true
+
+	var lastURL string
+	if resp != nil && len(resp.HTTP) > 0 {
+		for i := len(resp.HTTP) - 1; i >= 0; i-- {
+			entry := resp.HTTP[i]
+			if entry == nil {
+				continue
+			}
+			if entry.Response != nil && entry.Response.Request != nil && entry.Response.Request.URL != nil {
+				lastURL = entry.Response.Request.URL.String()
+				break
+			}
+			if strings.TrimSpace(entry.URL) != "" {
+				lastURL = entry.URL
+				break
 			}
 		}
 	}
-	return false
+
+	if lastURL != "" {
+		if isRDAPAggregator(lastURL) {
+			return true
+		}
+		if isRDAPAggregator(serverBase) {
+			// Started at aggregator; only authoritative if final host is a non-aggregator.
+			return canonicalHostname(lastURL) == ""
+		}
+		return false
+	}
+
+	return isRDAPAggregator(serverBase)
 }
 
 func (d *DomainChecker) cacheResult(ctx context.Context, name string, result *core.CheckResult) {

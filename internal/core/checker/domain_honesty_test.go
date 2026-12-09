@@ -151,4 +151,43 @@ func TestDomainChecker_FailedLookupNeverAvailable(t *testing.T) {
 			require.GreaterOrEqual(t, len(servers), 2, "expected fallback RDAP servers for .%s", tld)
 		}
 	})
+
+	t.Run("TrailingDotAggregatorAndRedirectToAggregator404NotAvailable", func(t *testing.T) {
+		require.True(t, isRDAPAggregator("https://rdap.org./domain/example.it"))
+		require.True(t, isRDAPAggregator("https://rdap.net./rdap/domain/example.it"))
+
+		// Non-aggregator bootstrap server redirecting onto rdap.org which returns 404.
+		store := &stubBootstrapStore{
+			servers: map[string][]string{"it": {"https://rdap.example.test"}},
+		}
+		client := &rdap.Client{
+			HTTP: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					redirectReq := r.Clone(r.Context())
+					redirectReq.URL.Host = "rdap.org."
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("not found")),
+						Request:    redirectReq,
+					}, nil
+				}),
+			},
+		}
+		dc := &DomainChecker{
+			Store:         store,
+			Client:        client,
+			RDAPOverrides: map[string][]string{},
+		}
+
+		res, err := dc.Check(context.Background(), "example.it")
+		require.NoError(t, err)
+		require.Equal(t, core.AvailabilityUnknown, res.Available)
+	})
+
+	t.Run("WhoisTakenMarkerBeatsNotFoundSubstring", func(t *testing.T) {
+		body := "Domain Name: example.com\nRegistrant Organization: Not Found LLC\nStatus: active\n"
+		avail, _ := interpretWhois(body, normalizeWhoisPatterns(WhoisFallbackConfig{}))
+		require.Equal(t, core.AvailabilityTaken, avail)
+	})
 }

@@ -173,12 +173,14 @@ var doctorCmd = &cobra.Command{
 			} else {
 				observability.CLILogger.Warn(fmt.Sprintf("[8/%d] Checking AI backend... ⚠️  not configured (run 'namelens setup' or see docs)", totalChecks))
 				observability.CLILogger.Info("       Expert analysis, name generation, and suitability checks require an AI backend.")
+				allChecks = false
 			}
 			for _, line := range formatConfiguredProviders(cfg.AILink) {
 				observability.CLILogger.Info("       " + line)
 			}
 		} else {
 			observability.CLILogger.Warn(fmt.Sprintf("[8/%d] Checking AI backend... ⚠️  skipped (config not loaded)", totalChecks))
+			allChecks = false
 		}
 
 		observability.CLILogger.Info("")
