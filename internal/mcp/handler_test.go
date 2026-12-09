@@ -140,10 +140,22 @@ func TestMCPProtocolAndReadOnlyTools(t *testing.T) {
 		require.Equal(t, http.StatusAccepted, rec.Code)
 		require.Empty(t, rec.Body.String())
 
-		// Empty batch rejected with -32600
+		// Invalid batch element returns id:null per JSON-RPC 2.0 spec
+		rec = postMCP(t, h, `[{"jsonrpc":"2.0","id":1,"method":"ping"},42]`)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var rawArr []map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rawArr))
+		require.Len(t, rawArr, 2)
+		require.Equal(t, "1", string(rawArr[0]["id"]))
+		idVal, hasID := rawArr[1]["id"]
+		require.True(t, hasID, "invalid batch error element must include id:null")
+		require.Equal(t, "null", string(idVal))
+
+		// Empty batch rejected with -32600 and id:null
 		rec = postMCP(t, h, `[]`)
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 		require.Contains(t, rec.Body.String(), `"code":-32600`)
+		require.Contains(t, rec.Body.String(), `"id":null`)
 	})
 
 	t.Run("ToolsListContainsOnlyReadOnlyTools", func(t *testing.T) {
@@ -194,6 +206,19 @@ func TestMCPProtocolAndReadOnlyTools(t *testing.T) {
 		rec = postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":12}`)
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 		require.Contains(t, rec.Body.String(), `"code":-32600`)
+		require.Contains(t, rec.Body.String(), `"id":null`)
+
+		// Scalar params rejected as -32600
+		for _, payload := range []string{
+			`{"jsonrpc":"2.0","id":1,"method":"ping","params":12}`,
+			`{"jsonrpc":"2.0","id":1,"method":"ping","params":true}`,
+			`{"jsonrpc":"2.0","id":1,"method":"ping","params":"oops"}`,
+			`{"jsonrpc":"2.0","id":1,"method":"ping","params":null}`,
+		} {
+			rec = postMCP(t, h, payload)
+			require.Equal(t, http.StatusBadRequest, rec.Code, "payload=%s", payload)
+			require.Contains(t, rec.Body.String(), `"code":-32600`, "payload=%s", payload)
+		}
 
 		// Trailing JSON rejected as -32700
 		rec = postMCP(t, h, `{"jsonrpc":"2.0","id":8,"method":"ping"} trailing`)

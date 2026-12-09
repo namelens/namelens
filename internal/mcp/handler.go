@@ -27,10 +27,13 @@ const (
 	rpcErrInvalidParams  = -32602
 )
 
-var supportedProtocolVersions = map[string]bool{
-	"2025-03-26": true,
-	"2024-11-05": true,
-}
+var (
+	supportedProtocolVersions = map[string]bool{
+		"2025-03-26": true,
+		"2024-11-05": true,
+	}
+	jsonNullID = json.RawMessage("null")
+)
 
 // Handler implements a stateless, read-only MCP Streamable HTTP endpoint
 // (JSON-RPC 2.0 over POST /mcp) backed by api.Server.
@@ -122,6 +125,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", http.MethodPost)
 		writeJSON(w, http.StatusMethodNotAllowed, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "only POST is supported on /mcp"},
 		})
 		return
@@ -132,6 +136,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isAllowedOrigin(origin) {
 		writeJSON(w, http.StatusForbidden, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "untrusted Origin header"},
 		})
 		return
@@ -141,6 +146,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !isJSONContentType(r.Header.Get("Content-Type")) {
 		writeJSON(w, http.StatusUnsupportedMediaType, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "Content-Type must be application/json"},
 		})
 		return
@@ -150,6 +156,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrParseError, Message: "failed to read request body"},
 		})
 		return
@@ -157,6 +164,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(body) > maxMCPBodyBytes {
 		writeJSON(w, http.StatusRequestEntityTooLarge, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "request body exceeds maximum size"},
 		})
 		return
@@ -167,6 +175,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := decodeSingleJSON(body, &topLevel, false); err != nil {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrParseError, Message: "invalid JSON-RPC payload"},
 		})
 		return
@@ -176,6 +185,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(trimmed) == 0 {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrParseError, Message: "empty JSON-RPC payload"},
 		})
 		return
@@ -189,6 +199,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if trimmed[0] != '{' {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "JSON-RPC payload must be an object or batch array"},
 		})
 		return
@@ -207,6 +218,7 @@ func (h *Handler) handleBatch(ctx context.Context, w http.ResponseWriter, raw []
 	if err := json.Unmarshal(raw, &items); err != nil {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrParseError, Message: "invalid JSON-RPC batch"},
 		})
 		return
@@ -214,6 +226,7 @@ func (h *Handler) handleBatch(ctx context.Context, w http.ResponseWriter, raw []
 	if len(items) == 0 {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "JSON-RPC batch must not be empty"},
 		})
 		return
@@ -221,6 +234,7 @@ func (h *Handler) handleBatch(ctx context.Context, w http.ResponseWriter, raw []
 	if len(items) > maxMCPBatchSize {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: fmt.Sprintf("JSON-RPC batch exceeds maximum size of %d", maxMCPBatchSize)},
 		})
 		return
@@ -245,6 +259,7 @@ func (h *Handler) processSingleMessage(ctx context.Context, raw []byte) (jsonRPC
 	if rpcErr != nil {
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
+			ID:      jsonNullID,
 			Error:   rpcErr,
 		}, false, http.StatusBadRequest
 	}
@@ -300,7 +315,13 @@ func parseRPCEnvelope(raw []byte) (parsedRPCRequest, *jsonRPCError) {
 
 	req := parsedRPCRequest{
 		Method: method,
-		Params: fields["params"],
+	}
+	if rawParams, hasParams := fields["params"]; hasParams {
+		trimmedParams := bytes.TrimSpace(rawParams)
+		if len(trimmedParams) == 0 || (trimmedParams[0] != '{' && trimmedParams[0] != '[') {
+			return parsedRPCRequest{}, &jsonRPCError{Code: rpcErrInvalidRequest, Message: "params must be a JSON object or array"}
+		}
+		req.Params = rawParams
 	}
 
 	rawID, hasID := fields["id"]
