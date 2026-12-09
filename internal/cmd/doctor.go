@@ -108,6 +108,9 @@ var doctorCmd = &cobra.Command{
 			if dbPath == "" {
 				dbPath = config.DefaultStorePath()
 			}
+			if strings.HasPrefix(strings.ToLower(dbPath), "file:") {
+				dbPath = strings.SplitN(dbPath[len("file:"):], "?", 2)[0]
+			}
 			// Resolve to absolute path for clarity
 			absPath, _ := filepath.Abs(dbPath)
 			if info, statErr := os.Stat(absPath); statErr == nil {
@@ -118,6 +121,7 @@ var doctorCmd = &cobra.Command{
 			} else if os.IsNotExist(statErr) {
 				observability.CLILogger.Warn(fmt.Sprintf("[6/%d] Checking database... ⚠️  %s (not created yet)", totalChecks, absPath),
 					zap.String("db_path", absPath))
+				allChecks = false
 			} else {
 				observability.CLILogger.Warn(fmt.Sprintf("[6/%d] Checking database... ⚠️  %s (error: %v)", totalChecks, absPath, statErr),
 					zap.String("db_path", absPath),

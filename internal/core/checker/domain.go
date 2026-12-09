@@ -449,10 +449,6 @@ func isRDAPAggregator(rawURL string) bool {
 // rather than an authoritative registry (either started at an aggregator without
 // redirecting to a non-aggregator, or ended at an aggregator responder).
 func isAggregator404(resp *rdap.Response, serverBase, finalServer string) bool {
-	if isRDAPAggregator(finalServer) {
-		return true
-	}
-
 	var lastURL string
 	if resp != nil && len(resp.HTTP) > 0 {
 		for i := len(resp.HTTP) - 1; i >= 0; i-- {
@@ -476,13 +472,13 @@ func isAggregator404(resp *rdap.Response, serverBase, finalServer string) bool {
 			return true
 		}
 		if isRDAPAggregator(serverBase) {
-			// Started at aggregator; only authoritative if final host is a non-aggregator.
+			// Started at aggregator; authoritative if final host is a non-aggregator.
 			return canonicalHostname(lastURL) == ""
 		}
 		return false
 	}
 
-	return isRDAPAggregator(serverBase)
+	return isRDAPAggregator(finalServer) || isRDAPAggregator(serverBase)
 }
 
 func (d *DomainChecker) cacheResult(ctx context.Context, name string, result *core.CheckResult) {

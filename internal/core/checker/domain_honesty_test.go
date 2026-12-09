@@ -185,6 +185,35 @@ func TestDomainChecker_FailedLookupNeverAvailable(t *testing.T) {
 		require.Equal(t, core.AvailabilityUnknown, res.Available)
 	})
 
+	t.Run("AggregatorRedirectOffToAuthoritative404IsAvailable", func(t *testing.T) {
+		store := &stubBootstrapStore{
+			servers: map[string][]string{"io": {"https://rdap.org"}},
+		}
+		client := &rdap.Client{
+			HTTP: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					authReq := r.Clone(r.Context())
+					authReq.URL.Host = "rdap.identitydigital.services"
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("not found")),
+						Request:    authReq,
+					}, nil
+				}),
+			},
+		}
+		dc := &DomainChecker{
+			Store:         store,
+			Client:        client,
+			RDAPOverrides: map[string][]string{},
+		}
+
+		res, err := dc.Check(context.Background(), "unregistered-example.io")
+		require.NoError(t, err)
+		require.Equal(t, core.AvailabilityAvailable, res.Available)
+	})
+
 	t.Run("WhoisTakenMarkerBeatsNotFoundSubstring", func(t *testing.T) {
 		body := "Domain Name: example.com\nRegistrant Organization: Not Found LLC\nStatus: active\n"
 		avail, _ := interpretWhois(body, normalizeWhoisPatterns(WhoisFallbackConfig{}))
