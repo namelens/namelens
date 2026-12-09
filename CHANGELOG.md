@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this project adheres to Semantic
 Versioning.
 
+## [0.2.6] - 2026-12-09
+
+Toolchain & dependency catch-up, pure-Go SQLite migration, checker honesty
+fixes, diagnostic improvements, and CLI ergonomics across PRs #10–#13.
+
+### Added
+
+- **Short-form provider aliases**: `--provider` on `check`, `generate`, and
+  `setup` now accepts `xai`, `openai`, and `anthropic` alongside full provider
+  IDs (`namelens-xai`, `namelens-openai`, `namelens-anthropic`)
+- **Expanded `namelens doctor` diagnostics**: checks RDAP bootstrap cache
+  staleness (`--bootstrap-max-age`, `--strict`), prints a non-secret summary of
+  configured AI providers and models, and handles `file:` SQLite URI database
+  paths
+- **`namelens batch --no-cache` and `-f`/`--file`**: bypass cache lookups in
+  batch runs and pass the names file via flag or positional argument
+- **Schema-aware candidate sanitization in `namelens generate`**: drops
+  malformed or undecodable candidate entries (such as embedded spaces or
+  conflicting case-alias JSON keys), logs dropped names to stderr, validates and
+  synchronizes `top_recommendations` against surviving candidates (including
+  dot-separated domain hacks and `domain`-shaped recommendations for
+  `short-domain-finder`), and returns an error if all candidates fail validation
+
+### Fixed
+
+- **Concurrent SQLite startup and migration locks**: configures `busy_timeout`
+  and single-connection pooling before `PingContext`, retries transient
+  `SQLITE_BUSY` / `SQLITE_BUSY_RECOVERY` errors with bounded backoff during open
+  and migration, and tolerates concurrent `ALTER TABLE ADD COLUMN` races
+- **RDAP / WHOIS availability honesty**: adds `.io`/`.dev`/`.app` fallback
+  overrides, detects aggregator 404 redirects using canonical hostnames and
+  final response URLs, falls back to WHOIS on RDAP error/429/unknown while
+  reusing valid cached WHOIS entries, and checks WHOIS taken markers before
+  availability substrings
+- **Anthropic default `max_tokens` ceiling**: increased from `4096` to `16384`
+  to prevent truncated deep responses
+- **HTTP middleware hygiene**: removed deprecated `chi` `middleware.RealIP` in
+  `internal/server/server.go`
+- **SQLite DSN validation**: hardened `file:` URI path validation (rejecting
+  injected `_pragma` query parameters, fragments, and non-localhost hosts)
+
+### Changed
+
+- **Go toolchain & dependencies**: bumped `go.mod` to Go `1.26.11`, updated CI
+  and release workflows to track `go-version-file: go.mod` and
+  `ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.19`, bumped `goneat` to
+  `v0.6.11`, and refreshed Go dependencies (`gofulmen v0.3.6`,
+  `sysprims v0.4.0`, `docprims v0.1.4`, `chi/v5 v5.5.0`, `openrdap v0.10.2`,
+  `cobra v1.10.2`, `zap v1.28.0`, `go-pretty v6.9.4`, `testify v1.12.1`,
+  `golang.org/x/*`) — clearing all reported dependency vulnerabilities
+- **Local SQLite driver**: replaced `github.com/tursodatabase/go-libsql` with
+  pure-Go `modernc.org/sqlite` while retaining `driver: libsql` as a local
+  configuration alias
+- **Default AI model configuration**: refreshed default model definitions in
+  `config/namelens/v0/namelens-defaults.yaml` (and embedded copy), `setup`, and
+  `doctor init` (with `expert.enabled: false` in `doctor init`)
+- **Suitability prompt guidance**: added anti-descriptiveness scoring rule in
+  `name-suitability.md`
+
 ## [0.2.5] - 2026-05-29
 
 Theme: **make `--expert` trustworthy.** JSON parity with markdown, calls that

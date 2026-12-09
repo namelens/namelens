@@ -3,6 +3,39 @@
 This file keeps notes for the latest three releases in reverse chronological
 order.
 
+## v0.2.6 (2026-12-09)
+
+Toolchain & dependency catch-up, pure-Go SQLite migration, checker honesty
+improvements, and CLI ergonomics landed across four pull requests (#10–#13).
+
+Highlights:
+
+- **Go 1.26.11+ toolchain & zero-vulnerability dependency refresh** (#10):
+  updated `go.mod`, CI/release workflows, and Go dependencies, clearing all
+  reported dependency vulnerabilities
+- **Pure-Go SQLite storage + concurrent startup hardening** (#10, #12): migrated
+  from `go-libsql` to `modernc.org/sqlite` (retaining `driver: libsql` as a
+  local alias), hardened `file:` URI validation, and fixed concurrent CLI
+  `SQLITE_BUSY` / `SQLITE_BUSY_RECOVERY` open and migration locks
+- **RDAP / WHOIS honesty & diagnostics** (#11): added `.io`/`.dev`/`.app`
+  fallback overrides, canonical aggregator 404 detection, WHOIS fallback on RDAP
+  error/429/unknown, taken-marker precedence, and `namelens doctor` bootstrap
+  staleness (`--bootstrap-max-age`, `--strict`) and provider/model summaries
+- **CLI ergonomics & generation hygiene** (#11, #13): added short-form
+  `--provider` aliases (`xai`, `openai`, `anthropic`), raised Anthropic default
+  `max_tokens` to `16384`, added `batch --no-cache` and `-f`/`--file`, and added
+  schema-aware candidate and recommendation sanitization in `generate`
+
+### Upgrade notes
+
+No breaking configuration changes; existing `driver: libsql` local configs
+continue to work via the `modernc.org/sqlite` alias. Run `namelens doctor` to
+inspect active provider/model overrides and RDAP bootstrap cache age.
+
+See [v0.2.6 full release notes](docs/releases/v0.2.6.md) for details.
+
+---
+
 ## v0.2.5 (2026-05-29)
 
 **Make `--expert` trustworthy.** JSON parity with markdown, calls that don't
@@ -214,104 +247,10 @@ ships a verified binary built against its pinned Go.
 
 ## v0.2.3 (2026-02-23)
 
-Dogfooding polish: bug fixes from the v0.2.2 naming exercise, brand workflow
-improvements, and provider routing UX.
+Dogfooding polish: brand context (`--context-file`, `--scan-dir`),
+`generate --provider`, `oss` profile, scoped phonetics, and seven bug fixes.
 
-Highlights:
-
-- **Brand context for review**: `--context-file` and `--scan-dir` pass product
-  context through to brand analyses — transforms generic AI guesses into
-  context-aware brand assessments
-- **Provider override for generate**: `--provider` enables invocation-scoped
-  provider selection for A/B testing across AI backends
-- **OSS profile**: Registry-and-handle-only checks for open-source projects
-- **Seven bug fixes** from dogfooding, including expert output cleanup and
-  schema validation corrections
-
-### Brand Context for Review
-
-Brand analyses without product context produce generic assessments. Now you can
-pass context directly:
-
-```bash
-# From a file (truncated to 2000 chars)
-namelens review myproject --mode=brand --depth=deep \
-  --context-file ./VISION.md
-
-# Scan a directory for context files
-namelens review myproject --mode=brand --depth=deep \
-  --scan-dir ./docs
-```
-
-The context is injected into `brand-plan` and `brand-proposal` prompts,
-producing assessments that reflect your actual product positioning, target
-audience, and competitive landscape.
-
-### Provider Override for Generate
-
-Switch AI providers per-invocation without editing config:
-
-```bash
-# Force Anthropic for this run only
-namelens generate "agent gateway" --provider namelens-anthropic
-
-# Force OpenAI with deep depth
-namelens generate "agent gateway" --depth deep --provider namelens-openai
-```
-
-Provider precedence: `--provider` flag > routing table > provider roles >
-default provider > single-provider fallback.
-
-Validation gives clear errors:
-
-- Unknown provider:
-  `unknown provider "foo" (valid: namelens-anthropic, namelens-openai, namelens-xai)`
-- Disabled provider: `provider "foo" is disabled`
-
-### OSS Profile
-
-Open-source projects rarely need domain checks. The new `oss` profile checks
-only package registries and social handles:
-
-```bash
-namelens check mylib --profile=oss
-# Checks: npm, pypi, cargo, github (no domains)
-```
-
-### Bug Fixes
-
-- **Expert output (B3, B11)**: NAME column in `check --expert` shows the checked
-  name, not "ailink" — fixed in two passes across `output/notes.go` and
-  `check.go`
-- **xAI markup (B5)**: Internal Grok citation markup (`<grok:render>`,
-  `<argument>` tags) stripped from responses before display
-- **Schema validation (B12)**: `brand-plan` prompt no longer fails schema
-  validation when called via `generate` or `review` — response schema matching
-  corrected for non-search prompts
-- **Check defaults (B6)**: `namelens check <name>` without `--profile` now
-  covers .com/.dev/.io/.app, npm/pypi/cargo, and GitHub
-- **Standalone binary**: CLI works correctly when run from outside the
-  repository directory — embedded config defaults used as fallback
-- **Deep generation**: `--depth=deep` now uses broader naming strategies for
-  less correlated candidates
-- **Profile slice aliasing**: Returned profile objects no longer share backing
-  arrays with global built-in definitions
-
-### Review Phonetics
-
-International phonetic analysis can now be scoped:
-
-```bash
-namelens review myname --mode=core --locales en,de,ja --keyboards qwerty,qwertz
-```
-
-### Upgrade Notes
-
-No breaking changes. All v0.2.2 configurations remain valid.
-
-The default check behavior has changed: bare `namelens check <name>` now checks
-more targets than before (4 TLDs + 3 registries + GitHub vs. just .com). Use
-`--profile=minimal` for the previous behavior.
+See [v0.2.3 full release notes](docs/releases/v0.2.3.md) for details.
 
 ---
 
