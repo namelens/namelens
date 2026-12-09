@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Download CI-built package artifacts from the verified read-only Release workflow run (PDR-0010).
+# Binds artifact selection to the exact verified run attempt via attempt-qualified names
+# and pinned numeric artifact IDs.
 set -euo pipefail
 for _git_var in $(compgen -e); do
     case "$_git_var" in
@@ -57,21 +59,39 @@ while IFS= read -r pkg; do
 done <<< "$pkg_output"
 [[ "${#packages[@]}" -gt 0 ]] || die 'no package assets declared'
 
+# Resolve pinned numeric artifact IDs for attempt-qualified artifact names (<pkg>-a<attempt>)
+artifacts_json="$(release_gh api "repos/namelens/namelens/actions/runs/${RUN_ID}/artifacts?per_page=100")"
+
 mkdir -p "${DEST_DIR}"
 [[ ! -L "${DEST_DIR}" ]] || die "destination must not be a symlink: ${DEST_DIR}"
 
-# Download and validate the complete artifact set in temp staging BEFORE mutating DEST_DIR.
 stage_tmp="$(mktemp -d)"
 trap 'rm -rf "$stage_tmp"' EXIT
 
-echo "→ Downloading ${#packages[@]} verified CI artifact(s) from run ${RUN_ID} (attempt ${RUN_ATTEMPT}) for ${TAG}..."
+echo "→ Downloading ${#packages[@]} verified CI artifact(s) by pinned ID from run ${RUN_ID} (attempt ${RUN_ATTEMPT})..."
 for pkg in "${packages[@]}"; do
-    release_gh run download "${RUN_ID}" --repo namelens/namelens --name "${pkg}" --dir "${stage_tmp}/${pkg}"
-    [[ -f "${stage_tmp}/${pkg}/${pkg}" && -s "${stage_tmp}/${pkg}/${pkg}" && ! -L "${stage_tmp}/${pkg}/${pkg}" ]] ||
-        die "downloaded artifact ${pkg} missing expected non-empty binary ${pkg}"
+    expected_name="${pkg}-a${RUN_ATTEMPT}"
+    matches="$(jq -c --arg name "$expected_name" '[.artifacts[] | select(.name == $name and .expired == false)]' <<< "$artifacts_json")"
+    [[ "$(jq 'length' <<< "$matches")" == "1" ]] ||
+        die "expected exactly one active artifact named ${expected_name} on run ${RUN_ID}"
+    art_id="$(jq -r '.[0].id' <<< "$matches")"
+    [[ "$art_id" =~ ^[0-9]+$ ]] || die "invalid artifact ID for ${expected_name}"
+
+    zip_path="${stage_tmp}/${pkg}.zip"
+    extract_dir="${stage_tmp}/${pkg}"
+    mkdir -p "$extract_dir"
+    release_gh api "repos/namelens/namelens/actions/artifacts/${art_id}/zip" > "$zip_path"
+    unzip -q -o "$zip_path" -d "$extract_dir"
+    [[ -f "${extract_dir}/${pkg}" && -s "${extract_dir}/${pkg}" && ! -L "${extract_dir}/${pkg}" ]] ||
+        die "downloaded artifact ${expected_name} (id=${art_id}) missing expected non-empty binary ${pkg}"
 done
 
-# All packages verified in temp staging: invalidate any stale manifests/signatures, then promote all.
+# Re-check that the run's latest attempt has not changed before promoting packages
+latest_attempt="$(release_gh api "repos/namelens/namelens/actions/runs/${RUN_ID}" --jq '.run_attempt')"
+[[ "$latest_attempt" == "$RUN_ATTEMPT" ]] ||
+    die "workflow run ${RUN_ID} attempt changed during download (expected ${RUN_ATTEMPT}, got ${latest_attempt})"
+
+# Invalidate stale manifests/signatures and promote all verified packages atomically
 rm -f "${DEST_DIR}/SHA256SUMS" "${DEST_DIR}/SHA256SUMS."* "${DEST_DIR}/SHA512SUMS" "${DEST_DIR}/SHA512SUMS."*
 for pkg in "${packages[@]}"; do
     [[ ! -L "${DEST_DIR}/${pkg}" ]] || die "destination file must not be a symlink: ${DEST_DIR}/${pkg}"

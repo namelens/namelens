@@ -88,12 +88,16 @@ print(json.dumps({a["name"]: a["id"] for a in remote_assets}, sort_keys=True))
 PY
 )"
 
-# 4. Download remote draft into a clean temp dir and verify byte-for-byte + checksums + signatures
+# 4. Download every remote draft asset by pinned numeric asset ID into a clean temp dir
 verify_dir="$(mktemp -d)"
 trap 'rm -rf "$verify_dir"' EXIT
 
-echo "→ Downloading ${#expected_assets[@]} remote draft asset(s) (release_id=${draft_id}) for pre-publish verification..."
-release_gh release download "${TAG}" --repo namelens/namelens --dir "${verify_dir}"
+echo "→ Downloading ${#expected_assets[@]} remote draft asset(s) by pinned asset ID (release_id=${draft_id})..."
+while IFS=$'\t' read -r name asset_id; do
+    [[ -n "$name" && "$asset_id" =~ ^[0-9]+$ ]] || die "invalid remote draft asset entry"
+    release_gh api -H "Accept: application/octet-stream" \
+        "repos/namelens/namelens/releases/assets/${asset_id}" > "${verify_dir}/${name}"
+done < <(jq -r '.assets[] | [.name, (.id | tostring)] | @tsv' <<< "$draft_json")
 
 for name in "${expected_assets[@]}"; do
     [[ -f "${verify_dir}/${name}" && ! -L "${verify_dir}/${name}" ]] ||
@@ -161,9 +165,11 @@ pub_json="$(release_gh api -X PATCH "repos/namelens/namelens/releases/${draft_id
     -F prerelease=false \
     -f make_latest=true)"
 
-# 8. Verify published snapshot matches pinned release ID and asset-ID snapshot
+# 8. Verify published snapshot matches pinned release ID, asset-ID snapshot, and immutability
 [[ "$(jq -r '.draft' <<< "$pub_json")" == "false" && "$(jq -r '.id' <<< "$pub_json")" == "$draft_id" ]] ||
     die "release ${draft_id} did not promote cleanly"
+[[ "$(jq -r '.immutable' <<< "$pub_json")" == "true" ]] ||
+    die "published release ${draft_id} does not report immutable=true (enable immutable releases on namelens/namelens)"
 pub_snapshot="$(
     python3 - "$pub_json" << 'PY'
 import json, sys

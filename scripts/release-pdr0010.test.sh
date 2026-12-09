@@ -107,6 +107,7 @@ permissions:
   contents: read
 jobs:
   verify-signature:
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
     steps:
@@ -119,6 +120,84 @@ jobs:
       - run: echo ok
 YAML
 expect_fail "verify-signature missing required verification steps" python3 scripts/check-release-workflow-readonly.py "$work/missing-verify-step.yml"
+
+cat > "$work/expr-continue-err.yml" << 'YAML'
+name: Release
+permissions:
+  contents: read
+jobs:
+  verify-signature:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    steps:
+      - continue-on-error: ${{ true }}
+        run: |
+          ./scripts/ci-install-decernor.sh
+          ./scripts/release-restore-tag-ref.sh
+          ./scripts/release-guard-tag-version.sh
+          ./scripts/verify-pinned-tag.sh
+          ./scripts/release-verify-committed-anchors.sh
+  build:
+    needs: verify-signature
+    permissions:
+      contents: read
+    steps:
+      - run: echo ok
+YAML
+expect_fail "expression continue-on-error: \${{ true }}" python3 scripts/check-release-workflow-readonly.py "$work/expr-continue-err.yml"
+
+cat > "$work/skipped-verify-step.yml" << 'YAML'
+name: Release
+permissions:
+  contents: read
+jobs:
+  verify-signature:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    steps:
+      - if: false
+        run: |
+          ./scripts/ci-install-decernor.sh
+          ./scripts/release-restore-tag-ref.sh
+          ./scripts/release-guard-tag-version.sh
+          ./scripts/verify-pinned-tag.sh
+          ./scripts/release-verify-committed-anchors.sh
+  build:
+    needs: verify-signature
+    permissions:
+      contents: read
+    steps:
+      - run: echo ok
+YAML
+expect_fail "conditionally skipped verify-signature step" python3 scripts/check-release-workflow-readonly.py "$work/skipped-verify-step.yml"
+
+cat > "$work/commented-verify.yml" << 'YAML'
+name: Release
+permissions:
+  contents: read
+jobs:
+  verify-signature:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    steps:
+      - run: |
+          # ./scripts/ci-install-decernor.sh
+          # ./scripts/release-restore-tag-ref.sh
+          # ./scripts/release-guard-tag-version.sh
+          # ./scripts/verify-pinned-tag.sh
+          # ./scripts/release-verify-committed-anchors.sh
+          echo noop
+  build:
+    needs: verify-signature
+    permissions:
+      contents: read
+    steps:
+      - run: echo ok
+YAML
+expect_fail "commented-out verification commands" python3 scripts/check-release-workflow-readonly.py "$work/commented-verify.yml"
 
 echo "=== 2. verify-checksums.sh exact declared package coverage ==="
 mkdir -p "$work/partial"

@@ -20,6 +20,7 @@ REQUIRED_VERIFY_MARKERS = (
     "verify-pinned-tag.sh",
     "release-verify-committed-anchors.sh",
 )
+EXPECTED_TAG_IF = "startsWith(github.ref, 'refs/tags/v')"
 FORBIDDEN_BUILD_IF_RE = re.compile(
     r"\b(?:always|failure|cancelled)\s*\(", re.IGNORECASE
 )
@@ -53,6 +54,26 @@ def check_permissions(scope: str, perms: object, errors: list[str]) -> None:
         )
 
 
+def check_no_continue_on_error(scope: str, obj: dict, errors: list[str]) -> None:
+    if "continue-on-error" in obj and obj["continue-on-error"] is not False:
+        errors.append(
+            f"{scope}: continue-on-error must be absent or literal false, got {obj['continue-on-error']!r}"
+        )
+
+
+def strip_shell_comments(script: str) -> str:
+    active: list[str] = []
+    for line in script.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Strip inline trailing comments preceded by whitespace
+        code = re.split(r"\s+#", stripped, maxsplit=1)[0]
+        if code.strip():
+            active.append(code)
+    return "\n".join(active)
+
+
 def check_workflow(path: pathlib.Path) -> list[str]:
     errors: list[str] = []
     if path.is_symlink() or not path.is_file():
@@ -78,9 +99,7 @@ def check_workflow(path: pathlib.Path) -> list[str]:
             errors.append(f"jobs.{job_id}: must be a mapping")
             continue
         check_permissions(f"jobs.{job_id}", job.get("permissions"), errors)
-
-        if job.get("continue-on-error") is True:
-            errors.append(f"jobs.{job_id}: continue-on-error must not be true")
+        check_no_continue_on_error(f"jobs.{job_id}", job, errors)
 
         steps = job.get("steps")
         if not isinstance(steps, list) or not steps:
@@ -88,21 +107,25 @@ def check_workflow(path: pathlib.Path) -> list[str]:
             steps = []
 
         if job_id == "verify-signature":
-            if isinstance(job.get("if"), str) and FORBIDDEN_BUILD_IF_RE.search(
-                job["if"]
-            ):
+            if job.get("if") != EXPECTED_TAG_IF:
                 errors.append(
-                    "jobs.verify-signature: forbidden status function in if condition"
+                    f"jobs.verify-signature: if condition must be {EXPECTED_TAG_IF!r}, got {job.get('if')!r}"
                 )
-            combined_run = "\n".join(
-                s.get("run", "")
-                for s in steps
-                if isinstance(s, dict) and isinstance(s.get("run"), str)
-            )
-            for marker in REQUIRED_VERIFY_MARKERS:
-                if marker not in combined_run:
+            active_runs: list[str] = []
+            for idx, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    continue
+                if "if" in step:
                     errors.append(
-                        f"jobs.verify-signature: missing required verification step {marker!r}"
+                        f"jobs.verify-signature.steps[{idx}]: conditional step skipping is forbidden"
+                    )
+                if isinstance(step.get("run"), str):
+                    active_runs.append(strip_shell_comments(step["run"]))
+            combined_active = "\n".join(active_runs)
+            for marker in REQUIRED_VERIFY_MARKERS:
+                if marker not in combined_active:
+                    errors.append(
+                        f"jobs.verify-signature: missing executable verification step {marker!r}"
                     )
         else:
             needs = job.get("needs")
@@ -125,10 +148,7 @@ def check_workflow(path: pathlib.Path) -> list[str]:
         for idx, step in enumerate(steps):
             if not isinstance(step, dict):
                 continue
-            if step.get("continue-on-error") is True:
-                errors.append(
-                    f"jobs.{job_id}.steps[{idx}]: continue-on-error must not be true"
-                )
+            check_no_continue_on_error(f"jobs.{job_id}.steps[{idx}]", step, errors)
             uses = step.get("uses")
             if isinstance(uses, str) and "gh-release" in uses.lower():
                 errors.append(
@@ -136,7 +156,7 @@ def check_workflow(path: pathlib.Path) -> list[str]:
                 )
             run = step.get("run")
             if isinstance(run, str):
-                lowered = run.lower()
+                lowered = strip_shell_comments(run).lower()
                 for forbidden in (
                     "gh release create",
                     "gh release upload",

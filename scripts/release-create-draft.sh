@@ -38,7 +38,8 @@ remote_tag_obj="$(release_gh api "repos/namelens/namelens/git/ref/tags/${TAG}" -
     die "remote annotated tag object (${remote_tag_obj:-absent}) differs from local (${local_tag_obj})"
 
 # Refuse if any release (draft or published) already exists for this tag
-existing_count="$(release_gh api "repos/namelens/namelens/releases?per_page=100" --jq --arg tag "$TAG" '[.[] | select(.tag_name == $tag)] | length')"
+releases_json="$(release_gh api "repos/namelens/namelens/releases?per_page=100")"
+existing_count="$(jq --arg tag "$TAG" '[.[] | select(.tag_name == $tag)] | length' <<< "$releases_json")"
 [[ "$existing_count" == "0" ]] ||
     die "release ${TAG} already exists on namelens/namelens (count=${existing_count}); inspect or recover explicitly before retrying"
 
