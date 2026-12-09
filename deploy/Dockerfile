@@ -2,7 +2,7 @@
 # Multi-stage Debian/glibc image for namelens (CGO + -tags sysprims_shared).
 # Targets:
 #   - runtime (default): lean non-root namelens server image
-#   - fly-tailscale:     extends runtime with tailscale/tailscaled for private tailnet-only Fly.io hosting
+#   - fly-tailscale:     extends runtime-base with tailscale/tailscaled for private tailnet-only Fly.io hosting
 
 FROM golang:1.26.11-bookworm AS builder
 
@@ -17,14 +17,19 @@ ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 
-RUN CGO_ENABLED=1 go build -tags sysprims_shared \
-    -ldflags="-X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE} -s -w" \
-    -trimpath \
-    -o /out/namelens \
-    ./cmd/namelens
+RUN set -eu; \
+    mkdir -p /out; \
+    CGO_ENABLED=1 go build -tags sysprims_shared \
+        -ldflags="-X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE} -s -w" \
+        -trimpath \
+        -o /out/namelens \
+        ./cmd/namelens; \
+    SYSPRIMS_DIR="$(go list -m -f '{{.Dir}}' github.com/3leaps/sysprims/bindings/go/sysprims)"; \
+    ARCH="$(go env GOARCH)"; \
+    cp "${SYSPRIMS_DIR}/lib-shared/linux-${ARCH}/libsysprims_ffi.so" /out/libsysprims_ffi.so
 
-# ── Default provider-agnostic runtime image ──────────────────────────────────
-FROM debian:bookworm-slim AS runtime
+# ── Shared runtime base (binary + libsysprims_ffi.so + non-root user) ────────
+FROM debian:bookworm-slim AS runtime-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -35,6 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R namelens:namelens /data /home/namelens
 
 COPY --from=builder /out/namelens /usr/local/bin/namelens
+COPY --from=builder /out/libsysprims_ffi.so /usr/local/lib/libsysprims_ffi.so
+RUN ldconfig
 
 ENV XDG_DATA_HOME=/data \
     XDG_CONFIG_HOME=/home/namelens/.config \
@@ -46,16 +53,11 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["curl", "--fail", "--silent", "http://127.0.0.1:8080/health/ready"]
 
-USER namelens
-ENTRYPOINT ["/usr/local/bin/namelens"]
-CMD ["serve", "--host", "0.0.0.0", "--port", "8080"]
-
 # ── Recipe #1: Fly.io + Tailscale-on-Fly (private tailnet only, no public IPs)
 FROM tailscale/tailscale:stable AS tailscale-bin
 
-FROM runtime AS fly-tailscale
+FROM runtime-base AS fly-tailscale
 
-USER root
 COPY --from=tailscale-bin /usr/local/bin/tailscaled /usr/local/bin/tailscaled
 COPY --from=tailscale-bin /usr/local/bin/tailscale /usr/local/bin/tailscale
 COPY deploy/recipes/fly-tailscale/entrypoint.sh /usr/local/bin/fly-tailscale-entrypoint.sh
@@ -67,3 +69,10 @@ RUN chmod 0755 /usr/local/bin/fly-tailscale-entrypoint.sh \
 USER namelens
 ENTRYPOINT ["/usr/local/bin/fly-tailscale-entrypoint.sh"]
 CMD []
+
+# ── Default provider-agnostic runtime image (final stage = default target) ───
+FROM runtime-base AS runtime
+
+USER namelens
+ENTRYPOINT ["/usr/local/bin/namelens"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8080"]

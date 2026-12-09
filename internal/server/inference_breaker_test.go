@@ -87,6 +87,48 @@ func TestAdminInferenceCircuitBreaker(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
+	t.Run("RejectsTrailingJSONWithoutMutation", func(t *testing.T) {
+		const token = "admin_test_secret_token"
+		t.Setenv("WORKHORSE_ADMIN_TOKEN", token)
+		t.Setenv("NAMELENS_ADMIN_TOKEN", token)
+
+		srv := NewWithAPI("localhost", 8080, "0.2.6", api.AuthConfig{}, nil)
+		require.False(t, srv.InferenceBreaker().Disabled())
+
+		for _, payload := range []string{
+			`{"disabled":true} invalid`,
+			`{"disabled":true}{"disabled":false}`,
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/admin/inference", strings.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code, "payload=%s", payload)
+			require.False(t, srv.InferenceBreaker().Disabled(), "breaker must not mutate on malformed payload=%s", payload)
+		}
+	})
+
+	t.Run("EnforcesAdminRateLimit", func(t *testing.T) {
+		const token = "admin_test_secret_token"
+		t.Setenv("WORKHORSE_ADMIN_TOKEN", token)
+		t.Setenv("NAMELENS_ADMIN_TOKEN", token)
+
+		srv := NewWithAPI("localhost", 8080, "0.2.6", api.AuthConfig{}, nil)
+		for i := 0; i < 5; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/admin/inference", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, "burst request %d should succeed", i)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/inference", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	})
+
 	t.Run("APIEnforcesTrippedBreakerImmediately", func(t *testing.T) {
 		const token = "admin_test_secret_token"
 		t.Setenv("WORKHORSE_ADMIN_TOKEN", token)

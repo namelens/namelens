@@ -14,18 +14,27 @@ NAMELENS_PORT="${NAMELENS_PORT:-8080}"
 
 mkdir -p "${TS_STATE_DIR}" "$(dirname "${TS_SOCKET}")"
 
+# Materialize TS_AUTHKEY into a 0600 temp file and unset the env var BEFORE
+# launching tailscaled or any other child process so no child inherits it.
+TS_AUTHKEY_FILE="$(mktemp)"
+chmod 600 "${TS_AUTHKEY_FILE}"
+printf '%s' "${TS_AUTHKEY}" > "${TS_AUTHKEY_FILE}"
+unset TS_AUTHKEY
+
+TS_PID=""
+cleanup() {
+    rm -f "${TS_AUTHKEY_FILE}" 2> /dev/null || true
+    if [ -n "${TS_PID}" ]; then
+        kill "${TS_PID}" 2> /dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
 tailscaled \
     --tun=userspace-networking \
     --statedir="${TS_STATE_DIR}" \
     --socket="${TS_SOCKET}" &
 TS_PID=$!
-
-TS_AUTHKEY_FILE=""
-cleanup() {
-    rm -f "${TS_AUTHKEY_FILE}" 2> /dev/null || true
-    kill "${TS_PID}" 2> /dev/null || true
-}
-trap cleanup EXIT INT TERM
 
 # Wait for tailscaled socket
 for _ in $(seq 1 30); do
@@ -39,13 +48,7 @@ done
     exit 1
 }
 
-# Write auth key to a 0600 temp file so it does not appear in process argv
-TS_AUTHKEY_FILE="$(mktemp)"
-chmod 600 "${TS_AUTHKEY_FILE}"
-printf '%s' "${TS_AUTHKEY}" > "${TS_AUTHKEY_FILE}"
-unset TS_AUTHKEY
-
-# Build tailscale up arguments without logging auth key
+# Build tailscale up arguments without logging auth key or exposing it in argv
 up_args=(
     "--socket=${TS_SOCKET}"
     "up"
@@ -62,18 +65,13 @@ tailscale "${up_args[@]}"
 rm -f "${TS_AUTHKEY_FILE}"
 TS_AUTHKEY_FILE=""
 
+# Expose local namelens via tailscale serve (works under userspace networking
+# and injects X-Forwarded-For so AuthMiddleware enforces API key auth on tailnet
+# callers when NAMELENS_CONTROL_PLANE_API_KEY is configured).
 if [ "${TS_SERVE_HTTPS}" = "1" ]; then
-    # Proxy Tailscale HTTPS (443) -> local namelens on 127.0.0.1:${NAMELENS_PORT}.
-    # tailscale serve sets X-Forwarded-For so namelens AuthMiddleware treats
-    # proxied tailnet callers as non-localhost and enforces API key auth when set.
     tailscale --socket="${TS_SOCKET}" serve --bg "http://127.0.0.1:${NAMELENS_PORT}"
-    exec /usr/local/bin/namelens serve --host 127.0.0.1 --port "${NAMELENS_PORT}" "$@"
+else
+    tailscale --socket="${TS_SOCKET}" serve --bg --http=80 "http://127.0.0.1:${NAMELENS_PORT}"
 fi
 
-# Direct tailnet IP binding (no TLS termination inside container)
-TS_IP="$(tailscale --socket="${TS_SOCKET}" ip -4 | head -n 1)"
-[ -n "${TS_IP}" ] || {
-    echo "error: unable to resolve Tailscale IPv4 address" >&2
-    exit 1
-}
-exec /usr/local/bin/namelens serve --host "${TS_IP}" --port "${NAMELENS_PORT}" "$@"
+exec /usr/local/bin/namelens serve --host 127.0.0.1 --port "${NAMELENS_PORT}" "$@"

@@ -90,10 +90,11 @@ func (s *Server) registerAdminEndpoint() {
 		Manager:   nil, // use default global manager
 	})
 
-	// Register admin endpoints (signal + live inference circuit breaker)
+	// Register admin endpoints (signal + live inference circuit breaker, both rate-limited 10/min burst 5)
+	inferenceLimiter := newAdminTokenBucket(adminRateLimitPerMinute, adminRateBurst)
 	s.router.Post("/admin/signal", handler.ServeHTTP)
-	s.router.Get("/admin/inference", s.handleAdminInferenceGet(adminToken))
-	s.router.Post("/admin/inference", s.handleAdminInferencePost(adminToken))
+	s.router.Get("/admin/inference", s.handleAdminInferenceGet(adminToken, inferenceLimiter))
+	s.router.Post("/admin/inference", s.handleAdminInferencePost(adminToken, inferenceLimiter))
 
 	if logger != nil {
 		logger.Info("Admin endpoints enabled",

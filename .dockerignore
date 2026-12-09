@@ -1,0 +1,22 @@
+# Exclude local secrets, state, VCS metadata, and build outputs from Docker build context.
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+bin/
+dist/
+sbom/
+coverage*
+.tmp/
+.worktrees/
+docs/
+planning/
+test/
+*.log
+*.out

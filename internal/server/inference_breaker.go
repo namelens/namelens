@@ -14,7 +14,50 @@ import (
 	"github.com/namelens/namelens/internal/observability"
 )
 
-const maxAdminBodyBytes = 4096
+const (
+	maxAdminBodyBytes       = 4096
+	adminRateLimitPerMinute = 10.0
+	adminRateBurst          = 5.0
+)
+
+type adminTokenBucket struct {
+	mu       sync.Mutex
+	tokens   float64
+	burst    float64
+	ratePerS float64
+	last     time.Time
+}
+
+func newAdminTokenBucket(perMinute, burst float64) *adminTokenBucket {
+	return &adminTokenBucket{
+		tokens:   burst,
+		burst:    burst,
+		ratePerS: perMinute / 60.0,
+		last:     time.Now(),
+	}
+}
+
+func (tb *adminTokenBucket) Allow() bool {
+	if tb == nil {
+		return true
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	now := time.Now()
+	elapsed := now.Sub(tb.last).Seconds()
+	if elapsed > 0 {
+		tb.tokens += elapsed * tb.ratePerS
+		if tb.tokens > tb.burst {
+			tb.tokens = tb.burst
+		}
+		tb.last = now
+	}
+	if tb.tokens < 1.0 {
+		return false
+	}
+	tb.tokens -= 1.0
+	return true
+}
 
 // InferenceBreakerState describes the current state of the live inference
 // circuit breaker.
@@ -93,20 +136,28 @@ type adminInferenceToggleRequest struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-func (s *Server) handleAdminInferenceGet(adminToken string) http.HandlerFunc {
+func (s *Server) handleAdminInferenceGet(adminToken string, limiter *adminTokenBucket) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !adminBearerAuthorized(r, adminToken) {
 			writeAdminJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if !limiter.Allow() {
+			writeAdminJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
 			return
 		}
 		writeAdminJSON(w, http.StatusOK, s.inferenceBreaker.State())
 	}
 }
 
-func (s *Server) handleAdminInferencePost(adminToken string) http.HandlerFunc {
+func (s *Server) handleAdminInferencePost(adminToken string, limiter *adminTokenBucket) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !adminBearerAuthorized(r, adminToken) {
 			writeAdminJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if !limiter.Allow() {
+			writeAdminJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
 			return
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxAdminBodyBytes+1))
@@ -124,6 +175,11 @@ func (s *Server) handleAdminInferencePost(adminToken string) http.HandlerFunc {
 		var req adminInferenceToggleRequest
 		if err := dec.Decode(&req); err != nil || req.Disabled == nil {
 			writeAdminJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON body must include boolean field 'disabled'"})
+			return
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			writeAdminJSON(w, http.StatusBadRequest, map[string]string{"error": "request body must contain a single JSON object"})
 			return
 		}
 
