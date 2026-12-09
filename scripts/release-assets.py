@@ -16,12 +16,58 @@ VALID_ROLES = frozenset(
     {"package", "manifest", "signature", "public-key", "anchor", "notes"}
 )
 VALID_DISPOSITIONS = frozenset({"required", "optional"})
-TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+CANONICAL_TAG_PATTERN = r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+TAG_RE = re.compile(CANONICAL_TAG_PATTERN)
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+REQUIRED_MANIFEST_ALGS = {"SHA256SUMS": "sha256", "SHA512SUMS": "sha512"}
+REQUIRED_SIG_PAIRS = frozenset(
+    {
+        ("SHA256SUMS", "openpgp"),
+        ("SHA256SUMS", "minisign"),
+        ("SHA512SUMS", "openpgp"),
+        ("SHA512SUMS", "minisign"),
+    }
+)
+REQUIRED_ANCHORS = frozenset(
+    {"expected-fingerprints.txt", "expected-fingerprints.ndjson"}
+)
+REQUIRED_PUBKEY_SCHEMES = frozenset({"minisign", "openpgp"})
 
 
 def fail(msg: str) -> None:
     print(f"error: {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+def validate_safe_asset_name(name: object, idx: int) -> str:
+    if not isinstance(name, str) or not name:
+        fail(f"asset[{idx}] has invalid name: {name!r}")
+    expanded = name.replace("{tag}", "v0.0.0")
+    if ".." in expanded or not SAFE_NAME_RE.fullmatch(expanded):
+        fail(f"asset[{idx}] has unsafe name: {name!r}")
+    return name
+
+
+def validate_repo_path(name: str, repo_path: object) -> None:
+    if not isinstance(repo_path, str) or not repo_path:
+        fail(f"asset {name} repo_path must be a non-empty string")
+    if (
+        repo_path.startswith(("/", "\\"))
+        or ".." in pathlib.PurePosixPath(repo_path).parts
+    ):
+        fail(
+            f"asset {name} repo_path must be repository-relative without traversal: {repo_path!r}"
+        )
+    if "{tag}" in repo_path:
+        expanded = repo_path.replace("{tag}", "v0.0.0")
+        if "{" in expanded or "}" in expanded:
+            fail(f"asset {name} repo_path has unsupported placeholder: {repo_path!r}")
+        return
+    if "{" in repo_path or "}" in repo_path:
+        fail(f"asset {name} repo_path has unsupported placeholder: {repo_path!r}")
+    target = ROOT / repo_path
+    if target.is_symlink() or not target.is_file():
+        fail(f"asset {name} repo_path missing: {repo_path}")
 
 
 def load_declaration(path: pathlib.Path) -> dict:
@@ -41,23 +87,49 @@ def load_declaration(path: pathlib.Path) -> dict:
         fail("declaration repository must be namelens/namelens")
     if data.get("binary_name") != "namelens":
         fail("declaration binary_name must be namelens")
+    if data.get("canonical_tag_pattern") != CANONICAL_TAG_PATTERN:
+        fail("declaration canonical_tag_pattern must match canonical vX.Y.Z pattern")
+    if data.get("companion_tags") != []:
+        fail("declaration companion_tags must be an empty list")
+    intent = data.get("default_publish_intent")
+    if (
+        not isinstance(intent, dict)
+        or intent.get("prerelease") is not False
+        or intent.get("latest") is not True
+    ):
+        fail(
+            "declaration default_publish_intent must set prerelease=false and latest=true"
+        )
+    src_arch = data.get("source_archives")
+    if (
+        not isinstance(src_arch, dict)
+        or src_arch.get("verified") is not False
+        or not isinstance(src_arch.get("note"), str)
+        or not src_arch["note"].strip()
+    ):
+        fail(
+            "declaration source_archives must set verified=false with a non-empty note"
+        )
 
     assets = data.get("assets")
     if not isinstance(assets, list) or not assets:
         fail("declaration assets must be a non-empty list")
 
     seen: set[str] = set()
-    manifests: set[str] = set()
+    manifests: dict[str, str] = {}
     packages: list[dict] = []
+    sig_pairs: set[tuple[str, str]] = set()
+    pubkey_schemes: set[str] = set()
+    anchors: set[str] = set()
+    notes_count = 0
+
     for idx, item in enumerate(assets):
         if not isinstance(item, dict):
             fail(f"asset[{idx}] must be an object")
-        name = item.get("name")
+        name = validate_safe_asset_name(item.get("name"), idx)
         role = item.get("role")
         disposition = item.get("disposition")
         multiplicity = item.get("multiplicity")
-        if not isinstance(name, str) or not name or "/" in name or "\\" in name:
-            fail(f"asset[{idx}] has invalid name: {name!r}")
         if name in seen:
             fail(f"duplicate asset name: {name}")
         seen.add(name)
@@ -67,33 +139,72 @@ def load_declaration(path: pathlib.Path) -> dict:
             fail(f"asset {name} has invalid disposition: {disposition!r}")
         if multiplicity != 1:
             fail(f"asset {name} multiplicity must be 1")
+
+        if "repo_path" in item:
+            validate_repo_path(name, item["repo_path"])
+
         if role == "manifest":
-            manifests.add(name)
+            alg = item.get("algorithm")
+            if (
+                name not in REQUIRED_MANIFEST_ALGS
+                or alg != REQUIRED_MANIFEST_ALGS[name]
+            ):
+                fail(f"manifest {name} has invalid algorithm {alg!r}")
+            manifests[name] = alg
         elif role == "package":
+            if "{tag}" in name:
+                fail(f"package asset name must not contain {{tag}} placeholder: {name}")
+            if disposition != "required":
+                fail(f"package {name} must have disposition 'required'")
             packages.append(item)
+        elif role == "signature":
+            scheme = item.get("scheme")
+            covers = item.get("covers")
+            if (covers, scheme) not in REQUIRED_SIG_PAIRS:
+                fail(
+                    f"signature {name} has invalid covers/scheme: ({covers!r}, {scheme!r})"
+                )
+            if disposition != "required":
+                fail(f"signature {name} must have disposition 'required'")
+            sig_pairs.add((covers, scheme))
+        elif role == "public-key":
+            scheme = item.get("scheme")
+            if scheme not in REQUIRED_PUBKEY_SCHEMES:
+                fail(f"public-key {name} has invalid scheme: {scheme!r}")
+            if "repo_path" not in item:
+                fail(f"public-key {name} requires repo_path")
+            pubkey_schemes.add(scheme)
+        elif role == "anchor":
+            if "repo_path" not in item:
+                fail(f"anchor {name} requires repo_path")
+            anchors.add(name)
+        elif role == "notes":
+            if "repo_path" not in item:
+                fail(f"notes {name} requires repo_path")
+            notes_count += 1
 
     if not packages:
         fail("declaration must include at least one package asset")
-    if not {"SHA256SUMS", "SHA512SUMS"}.issubset(manifests):
+    if set(manifests) != set(REQUIRED_MANIFEST_ALGS):
         fail("declaration must include SHA256SUMS and SHA512SUMS manifests")
-
     for pkg in packages:
         covered = pkg.get("manifests")
-        if not isinstance(covered, list) or not set(covered).issubset(manifests):
-            fail(f"package {pkg['name']} references undeclared manifests")
-
-    for item in assets:
-        if item["role"] == "signature" and item.get("covers") not in manifests:
+        if not isinstance(covered, list) or set(covered) != set(REQUIRED_MANIFEST_ALGS):
             fail(
-                f"signature {item['name']} covers undeclared manifest {item.get('covers')!r}"
+                f"package {pkg['name']} must be covered by both SHA256SUMS and SHA512SUMS"
             )
-        repo_path = item.get("repo_path")
-        if repo_path is not None:
-            if not isinstance(repo_path, str) or "{tag}" in repo_path:
-                continue
-            target = ROOT / repo_path
-            if target.is_symlink() or not target.is_file():
-                fail(f"asset {item['name']} repo_path missing: {repo_path}")
+    if sig_pairs != REQUIRED_SIG_PAIRS:
+        fail(
+            "declaration must include openpgp and minisign signatures for both SHA256SUMS and SHA512SUMS"
+        )
+    if pubkey_schemes != REQUIRED_PUBKEY_SCHEMES:
+        fail("declaration must include both minisign and openpgp public-key assets")
+    if anchors != REQUIRED_ANCHORS:
+        fail(
+            "declaration must include expected-fingerprints.txt and expected-fingerprints.ndjson anchors"
+        )
+    if notes_count < 1:
+        fail("declaration must include a release notes asset")
 
     return data
 
@@ -113,6 +224,7 @@ def main() -> None:
     if args.list_role:
         if args.tag and not TAG_RE.fullmatch(args.tag):
             fail(f"invalid canonical tag: {args.tag}")
+        out: list[str] = []
         for item in data["assets"]:
             if item["role"] == args.list_role:
                 name = item["name"]
@@ -120,7 +232,9 @@ def main() -> None:
                     if not args.tag:
                         fail(f"--tag required to expand {name}")
                     name = name.replace("{tag}", args.tag)
-                print(name)
+                out.append(name)
+        for line in out:
+            print(line)
         return
 
     print(f"[ok] release asset declaration valid ({len(data['assets'])} assets)")

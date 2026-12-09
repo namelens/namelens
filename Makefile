@@ -441,10 +441,11 @@ release-build: release-clean ## Build release artifacts locally (for manual rele
 	@echo "→ Building release artifacts for $(BINARY_NAME) v$(VERSION)..."
 	@mkdir -p "$(DIST_RELEASE)"
 	@# Note: CGO required - only current platform supported
-	@CGO_ENABLED=1 $(GOCMD) build -tags sysprims_shared -ldflags="$(LDFLAGS) -s -w" -trimpath \
-		-o "$(DIST_RELEASE)/$(BINARY_NAME)-$(shell go env GOOS)-$(shell go env GOARCH)" \
-		./cmd/$(BINARY_NAME)
-	@$(MAKE) release-checksums
+	@local_asset="$(BINARY_NAME)-$(shell go env GOOS)-$(shell go env GOARCH)"; \
+	CGO_ENABLED=1 $(GOCMD) build -tags sysprims_shared -ldflags="$(LDFLAGS) -s -w" -trimpath \
+		-o "$(DIST_RELEASE)/$$local_asset" \
+		./cmd/$(BINARY_NAME) && \
+	./scripts/generate-checksums.sh --single "$$local_asset" "$(DIST_RELEASE)" "$(BINARY_NAME)"
 	@echo "✅ Release build complete (current platform only)"
 	@echo "   For multi-platform builds, use CI (push a tag)"
 
