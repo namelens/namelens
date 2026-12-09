@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/namelens/namelens/internal/config"
@@ -72,4 +73,40 @@ func TestOpenUppercaseFileURIRemainsReadOnly(t *testing.T) {
 
 	_, err = ro.DB.ExecContext(ctx, "INSERT INTO t (id) VALUES (1)")
 	require.Error(t, err, "expected write to fail on read-only FILE: URI")
+}
+
+func TestConcurrentOpenAndMigrate(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
+
+	const workers = 10
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := Open(ctx, config.StoreConfig{
+				Driver: "sqlite",
+				Path:   dbPath,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer func() { _ = s.Close() }()
+
+			if err := s.Migrate(ctx); err != nil {
+				errs <- err
+				return
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err, "concurrent Open+Migrate must not fail with SQLITE_BUSY / 261")
+	}
 }

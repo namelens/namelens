@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 var schemaStatements = []string{
@@ -71,7 +72,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 
 	for _, stmt := range schemaStatements {
-		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
+		if err := retrySQLiteBusy(ctx, 5*time.Second, func(callCtx context.Context) error {
+			_, execErr := s.DB.ExecContext(callCtx, stmt)
+			return execErr
+		}); err != nil {
 			return fmt.Errorf("store migration failed: %w", err)
 		}
 	}
