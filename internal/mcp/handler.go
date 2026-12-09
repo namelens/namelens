@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/namelens/namelens/internal/api"
@@ -16,6 +19,7 @@ import (
 const (
 	defaultProtocolVersion = "2025-03-26"
 	maxMCPBodyBytes        = 64 * 1024
+	maxMCPBatchSize        = 20
 
 	rpcErrParseError     = -32700
 	rpcErrInvalidRequest = -32600
@@ -39,11 +43,11 @@ func NewHandler(apiServer *api.Server) *Handler {
 	return &Handler{apiServer: apiServer}
 }
 
-type jsonRPCRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+type parsedRPCRequest struct {
+	ID             json.RawMessage
+	IsNotification bool
+	Method         string
+	Params         json.RawMessage
 }
 
 type jsonRPCResponse struct {
@@ -93,21 +97,21 @@ type callToolResult struct {
 }
 
 type checkNameArgs struct {
-	Name       string   `json:"name"`
-	Profile    *string  `json:"profile,omitempty"`
-	TLDs       []string `json:"tlds,omitempty"`
-	Registries []string `json:"registries,omitempty"`
-	Handles    []string `json:"handles,omitempty"`
-	Expert     *bool    `json:"expert,omitempty"`
+	Name       string    `json:"name"`
+	Profile    *string   `json:"profile,omitempty"`
+	TLDs       *[]string `json:"tlds,omitempty"`
+	Registries *[]string `json:"registries,omitempty"`
+	Handles    *[]string `json:"handles,omitempty"`
+	Expert     *bool     `json:"expert,omitempty"`
 }
 
 type compareNamesArgs struct {
-	Names      []string `json:"names"`
-	Profile    *string  `json:"profile,omitempty"`
-	TLDs       []string `json:"tlds,omitempty"`
-	Registries []string `json:"registries,omitempty"`
-	Handles    []string `json:"handles,omitempty"`
-	Expert     *bool    `json:"expert,omitempty"`
+	Names      []string  `json:"names"`
+	Profile    *string   `json:"profile,omitempty"`
+	TLDs       *[]string `json:"tlds,omitempty"`
+	Registries *[]string `json:"registries,omitempty"`
+	Handles    *[]string `json:"handles,omitempty"`
+	Expert     *bool     `json:"expert,omitempty"`
 }
 
 // ServeHTTP handles MCP Streamable HTTP requests on /mcp.
@@ -119,6 +123,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, jsonRPCResponse{
 			JSONRPC: "2.0",
 			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "only POST is supported on /mcp"},
+		})
+		return
+	}
+
+	// Validate Origin header per MCP 2025-03-26 Streamable HTTP transport spec
+	// to prevent DNS rebinding and cross-origin browser abuse.
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !isAllowedOrigin(origin) {
+		writeJSON(w, http.StatusForbidden, jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "untrusted Origin header"},
+		})
+		return
+	}
+
+	// Require application/json Content-Type to block browser simple requests (e.g. text/plain).
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		writeJSON(w, http.StatusUnsupportedMediaType, jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "Content-Type must be application/json"},
 		})
 		return
 	}
@@ -139,69 +162,225 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req jsonRPCRequest
-	if err := decodeSingleJSON(body, &req, false); err != nil {
+	// Parse a single top-level JSON value (object or batch array) and reject trailing data.
+	var topLevel json.RawMessage
+	if err := decodeSingleJSON(body, &topLevel, false); err != nil {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
-			Error:   &jsonRPCError{Code: rpcErrParseError, Message: "invalid JSON-RPC request"},
+			Error:   &jsonRPCError{Code: rpcErrParseError, Message: "invalid JSON-RPC payload"},
 		})
 		return
 	}
 
-	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+	trimmed := bytes.TrimSpace(topLevel)
+	if len(trimmed) == 0 {
 		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "jsonrpc must be '2.0' and method is required"},
+			Error:   &jsonRPCError{Code: rpcErrParseError, Message: "empty JSON-RPC payload"},
 		})
 		return
 	}
 
-	// Notifications (no id) return 202 Accepted with empty body per MCP Streamable HTTP.
-	if isNotification(req) {
+	if trimmed[0] == '[' {
+		h.handleBatch(r.Context(), w, trimmed)
+		return
+	}
+
+	if trimmed[0] != '{' {
+		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "JSON-RPC payload must be an object or batch array"},
+		})
+		return
+	}
+
+	resp, isNotif, status := h.processSingleMessage(r.Context(), trimmed)
+	if isNotif {
 		w.WriteHeader(http.StatusAccepted)
 		return
+	}
+	writeJSON(w, status, resp)
+}
+
+func (h *Handler) handleBatch(ctx context.Context, w http.ResponseWriter, raw []byte) {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &jsonRPCError{Code: rpcErrParseError, Message: "invalid JSON-RPC batch"},
+		})
+		return
+	}
+	if len(items) == 0 {
+		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: "JSON-RPC batch must not be empty"},
+		})
+		return
+	}
+	if len(items) > maxMCPBatchSize {
+		writeJSON(w, http.StatusBadRequest, jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   &jsonRPCError{Code: rpcErrInvalidRequest, Message: fmt.Sprintf("JSON-RPC batch exceeds maximum size of %d", maxMCPBatchSize)},
+		})
+		return
+	}
+
+	responses := make([]jsonRPCResponse, 0, len(items))
+	for _, item := range items {
+		resp, isNotif, _ := h.processSingleMessage(ctx, item)
+		if !isNotif {
+			responses = append(responses, resp)
+		}
+	}
+	if len(responses) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	writeJSON(w, http.StatusOK, responses)
+}
+
+func (h *Handler) processSingleMessage(ctx context.Context, raw []byte) (jsonRPCResponse, bool, int) {
+	req, rpcErr := parseRPCEnvelope(raw)
+	if rpcErr != nil {
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error:   rpcErr,
+		}, false, http.StatusBadRequest
+	}
+	if req.IsNotification {
+		return jsonRPCResponse{}, true, http.StatusAccepted
 	}
 
 	switch req.Method {
 	case "initialize":
-		h.handleInitialize(w, req)
+		return h.handleInitialize(req), false, http.StatusOK
 	case "ping":
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result:  map[string]any{},
-		})
+		}, false, http.StatusOK
 	case "tools/list":
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
 				"tools": readOnlyTools(),
 			},
-		})
+		}, false, http.StatusOK
 	case "tools/call":
-		h.handleToolCall(r.Context(), w, req)
+		return h.handleToolCall(ctx, req), false, http.StatusOK
 	default:
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &jsonRPCError{Code: rpcErrMethodNotFound, Message: fmt.Sprintf("method not found: %s", req.Method)},
-		})
+		}, false, http.StatusOK
 	}
 }
 
-func (h *Handler) handleInitialize(w http.ResponseWriter, req jsonRPCRequest) {
+func parseRPCEnvelope(raw []byte) (parsedRPCRequest, *jsonRPCError) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return parsedRPCRequest{}, &jsonRPCError{Code: rpcErrInvalidRequest, Message: "JSON-RPC message must be a JSON object"}
+	}
+
+	var version string
+	rawVer, ok := fields["jsonrpc"]
+	if !ok || json.Unmarshal(rawVer, &version) != nil || version != "2.0" {
+		return parsedRPCRequest{}, &jsonRPCError{Code: rpcErrInvalidRequest, Message: "jsonrpc must be '2.0'"}
+	}
+
+	var method string
+	rawMethod, ok := fields["method"]
+	if !ok || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
+		return parsedRPCRequest{}, &jsonRPCError{Code: rpcErrInvalidRequest, Message: "method must be a non-empty string"}
+	}
+
+	req := parsedRPCRequest{
+		Method: method,
+		Params: fields["params"],
+	}
+
+	rawID, hasID := fields["id"]
+	if !hasID {
+		req.IsNotification = true
+		return req, nil
+	}
+
+	if !isValidRequestID(rawID) {
+		return parsedRPCRequest{}, &jsonRPCError{Code: rpcErrInvalidRequest, Message: "id must be a string or number"}
+	}
+	req.ID = rawID
+	return req, nil
+}
+
+// isValidRequestID enforces MCP 2025-03-26 JSON-RPC ID rules:
+// id MUST be a JSON string or JSON number (never null, object, array, or boolean).
+func isValidRequestID(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		return json.Unmarshal(trimmed, &s) == nil
+	}
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err == nil {
+		// Ensure the raw token wasn't a quoted string or null/bool
+		if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedOrigin(rawOrigin string) bool {
+	u, err := url.Parse(rawOrigin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func isJSONContentType(header string) bool {
+	if strings.TrimSpace(header) == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(header)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
+
+func (h *Handler) handleInitialize(req parsedRPCRequest) jsonRPCResponse {
 	protocolVersion := defaultProtocolVersion
 	if len(bytes.TrimSpace(req.Params)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Params), []byte("null")) {
 		var params initializeParams
 		if err := decodeSingleJSON(req.Params, &params, false); err != nil {
-			writeJSON(w, http.StatusOK, jsonRPCResponse{
+			return jsonRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
 				Error:   &jsonRPCError{Code: rpcErrInvalidParams, Message: "invalid initialize params"},
-			})
-			return
+			}
 		}
 		if supportedProtocolVersions[params.ProtocolVersion] {
 			protocolVersion = params.ProtocolVersion
@@ -213,7 +392,7 @@ func (h *Handler) handleInitialize(w http.ResponseWriter, req jsonRPCRequest) {
 		version = h.apiServer.Version()
 	}
 
-	writeJSON(w, http.StatusOK, jsonRPCResponse{
+	return jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
 		Result: map[string]any{
@@ -228,80 +407,74 @@ func (h *Handler) handleInitialize(w http.ResponseWriter, req jsonRPCRequest) {
 				"version": version,
 			},
 		},
-	})
+	}
 }
 
-func (h *Handler) handleToolCall(ctx context.Context, w http.ResponseWriter, req jsonRPCRequest) {
+func (h *Handler) handleToolCall(ctx context.Context, req parsedRPCRequest) jsonRPCResponse {
 	var params toolCallParams
 	if err := decodeSingleJSON(req.Params, &params, false); err != nil || strings.TrimSpace(params.Name) == "" {
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidParams, Message: "tools/call requires params.name"},
-		})
-		return
+		}
 	}
 
 	if h.apiServer == nil {
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result:  toolErrorResult("control plane API server is not initialized"),
-		})
-		return
+		}
 	}
 
 	switch params.Name {
 	case "check_name":
-		h.callCheckName(ctx, w, req.ID, params.Arguments)
+		return h.callCheckName(ctx, req.ID, params.Arguments)
 	case "compare_names":
-		h.callCompareNames(ctx, w, req.ID, params.Arguments)
+		return h.callCompareNames(ctx, req.ID, params.Arguments)
 	case "list_profiles":
-		h.callListProfiles(w, req.ID, params.Arguments)
+		return h.callListProfiles(req.ID, params.Arguments)
 	case "get_status":
-		h.callGetStatus(w, req.ID, params.Arguments)
+		return h.callGetStatus(req.ID, params.Arguments)
 	default:
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &jsonRPCError{Code: rpcErrInvalidParams, Message: fmt.Sprintf("unknown tool: %s", params.Name)},
-		})
+		}
 	}
 }
 
-func (h *Handler) callCheckName(ctx context.Context, w http.ResponseWriter, id json.RawMessage, rawArgs json.RawMessage) {
+func (h *Handler) callCheckName(ctx context.Context, id json.RawMessage, rawArgs json.RawMessage) jsonRPCResponse {
 	var args checkNameArgs
 	if err := decodeToolArgs(rawArgs, &args); err != nil {
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
-			Result:  toolErrorResult("invalid check_name arguments: " + err.Error()),
-		})
-		return
+			Error:   &jsonRPCError{Code: rpcErrInvalidParams, Message: "invalid check_name arguments: " + err.Error()},
+		}
 	}
 
 	apiReq := api.CheckRequest{
 		Name:   args.Name,
 		Expert: args.Expert,
+		Tlds:   args.TLDs,
 	}
 	if args.Profile != nil {
 		p := api.CheckRequestProfile(*args.Profile)
 		apiReq.Profile = &p
 	}
-	if len(args.TLDs) > 0 {
-		tlds := args.TLDs
-		apiReq.Tlds = &tlds
-	}
-	if len(args.Registries) > 0 {
-		regs := make([]api.CheckRequestRegistries, len(args.Registries))
-		for i, r := range args.Registries {
+	if args.Registries != nil {
+		regs := make([]api.CheckRequestRegistries, len(*args.Registries))
+		for i, r := range *args.Registries {
 			regs[i] = api.CheckRequestRegistries(r)
 		}
 		apiReq.Registries = &regs
 	}
-	if len(args.Handles) > 0 {
-		hdls := make([]api.CheckRequestHandles, len(args.Handles))
-		for i, hdl := range args.Handles {
+	if args.Handles != nil {
+		hdls := make([]api.CheckRequestHandles, len(*args.Handles))
+		for i, hdl := range *args.Handles {
 			hdls[i] = api.CheckRequestHandles(hdl)
 		}
 		apiReq.Handles = &hdls
@@ -309,54 +482,49 @@ func (h *Handler) callCheckName(ctx context.Context, w http.ResponseWriter, id j
 
 	resp, err := h.apiServer.CheckNameData(ctx, apiReq)
 	if err != nil {
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
 			Result:  toolErrorResult(err.Error()),
-		})
-		return
+		}
 	}
 
-	writeJSON(w, http.StatusOK, jsonRPCResponse{
+	return jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result:  toolSuccessResult(resp),
-	})
+	}
 }
 
-func (h *Handler) callCompareNames(ctx context.Context, w http.ResponseWriter, id json.RawMessage, rawArgs json.RawMessage) {
+func (h *Handler) callCompareNames(ctx context.Context, id json.RawMessage, rawArgs json.RawMessage) jsonRPCResponse {
 	var args compareNamesArgs
 	if err := decodeToolArgs(rawArgs, &args); err != nil {
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
-			Result:  toolErrorResult("invalid compare_names arguments: " + err.Error()),
-		})
-		return
+			Error:   &jsonRPCError{Code: rpcErrInvalidParams, Message: "invalid compare_names arguments: " + err.Error()},
+		}
 	}
 
 	apiReq := api.CompareRequest{
 		Names:  args.Names,
 		Expert: args.Expert,
+		Tlds:   args.TLDs,
 	}
 	if args.Profile != nil {
 		p := api.CompareRequestProfile(*args.Profile)
 		apiReq.Profile = &p
 	}
-	if len(args.TLDs) > 0 {
-		tlds := args.TLDs
-		apiReq.Tlds = &tlds
-	}
-	if len(args.Registries) > 0 {
-		regs := make([]api.CompareRequestRegistries, len(args.Registries))
-		for i, r := range args.Registries {
+	if args.Registries != nil {
+		regs := make([]api.CompareRequestRegistries, len(*args.Registries))
+		for i, r := range *args.Registries {
 			regs[i] = api.CompareRequestRegistries(r)
 		}
 		apiReq.Registries = &regs
 	}
-	if len(args.Handles) > 0 {
-		hdls := make([]api.CompareRequestHandles, len(args.Handles))
-		for i, hdl := range args.Handles {
+	if args.Handles != nil {
+		hdls := make([]api.CompareRequestHandles, len(*args.Handles))
+		for i, hdl := range *args.Handles {
 			hdls[i] = api.CompareRequestHandles(hdl)
 		}
 		apiReq.Handles = &hdls
@@ -364,49 +532,46 @@ func (h *Handler) callCompareNames(ctx context.Context, w http.ResponseWriter, i
 
 	resp, err := h.apiServer.CompareCandidatesData(ctx, apiReq)
 	if err != nil {
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
 			Result:  toolErrorResult(err.Error()),
-		})
-		return
+		}
 	}
 
-	writeJSON(w, http.StatusOK, jsonRPCResponse{
+	return jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result:  toolSuccessResult(resp),
-	})
+	}
 }
 
-func (h *Handler) callListProfiles(w http.ResponseWriter, id json.RawMessage, rawArgs json.RawMessage) {
+func (h *Handler) callListProfiles(id json.RawMessage, rawArgs json.RawMessage) jsonRPCResponse {
 	var empty struct{}
 	if err := decodeOptionalEmptyArgs(rawArgs, &empty); err != nil {
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
-			Result:  toolErrorResult("invalid list_profiles arguments: " + err.Error()),
-		})
-		return
+			Error:   &jsonRPCError{Code: rpcErrInvalidParams, Message: "invalid list_profiles arguments: " + err.Error()},
+		}
 	}
 
 	resp := h.apiServer.ListProfilesData()
-	writeJSON(w, http.StatusOK, jsonRPCResponse{
+	return jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result:  toolSuccessResult(resp),
-	})
+	}
 }
 
-func (h *Handler) callGetStatus(w http.ResponseWriter, id json.RawMessage, rawArgs json.RawMessage) {
+func (h *Handler) callGetStatus(id json.RawMessage, rawArgs json.RawMessage) jsonRPCResponse {
 	var empty struct{}
 	if err := decodeOptionalEmptyArgs(rawArgs, &empty); err != nil {
-		writeJSON(w, http.StatusOK, jsonRPCResponse{
+		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
-			Result:  toolErrorResult("invalid get_status arguments: " + err.Error()),
-		})
-		return
+			Error:   &jsonRPCError{Code: rpcErrInvalidParams, Message: "invalid get_status arguments: " + err.Error()},
+		}
 	}
 
 	status := h.apiServer.StatusData()
@@ -415,11 +580,11 @@ func (h *Handler) callGetStatus(w http.ResponseWriter, id json.RawMessage, rawAr
 		"inference_disabled": h.apiServer.IsInferenceDisabled(),
 		"providers":          status.Providers,
 	}
-	writeJSON(w, http.StatusOK, jsonRPCResponse{
+	return jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result:  toolSuccessResult(payload),
-	})
+	}
 }
 
 func readOnlyTools() []toolDefinition {
@@ -447,9 +612,9 @@ func readOnlyTools() []toolDefinition {
 				"properties": map[string]any{
 					"name":       map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "description": "Candidate name to check"},
 					"profile":    map[string]any{"type": "string", "description": "Built-in profile name (e.g. minimal, developer, startup, comprehensive)"},
-					"tlds":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional TLD list override"},
-					"registries": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional package registry list override"},
-					"handles":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional social handle list override"},
+					"tlds":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional TLD list override (pass [] to suppress domain checks)"},
+					"registries": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional package registry list override (pass [] to suppress registry checks)"},
+					"handles":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional social handle list override (pass [] to suppress handle checks)"},
 					"expert":     map[string]any{"type": "boolean", "description": "Request AI expert analysis (subject to server inference circuit breaker)"},
 				},
 			},
@@ -493,11 +658,6 @@ func readOnlyTools() []toolDefinition {
 			},
 		},
 	}
-}
-
-func isNotification(req jsonRPCRequest) bool {
-	trimmedID := bytes.TrimSpace(req.ID)
-	return len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte("null"))
 }
 
 func decodeSingleJSON(data []byte, dst any, disallowUnknown bool) error {

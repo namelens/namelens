@@ -29,13 +29,24 @@ func TestMCPRouteSharesAuthAndCircuitBreaker(t *testing.T) {
 
 	// Unauthenticated remote caller is rejected with 401
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "100.64.0.10:54321"
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 
+	// Untrusted Origin from localhost is STILL rejected with 403 even with AllowLocalhost=true
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
 	// Valid Bearer token succeeds
 	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "100.64.0.10:54321"
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	rec = httptest.NewRecorder()
@@ -44,6 +55,7 @@ func TestMCPRouteSharesAuthAndCircuitBreaker(t *testing.T) {
 
 	// Valid X-API-Key succeeds
 	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "100.64.0.10:54321"
 	req.Header.Set("X-API-Key", apiKey)
 	rec = httptest.NewRecorder()
@@ -59,6 +71,7 @@ func TestMCPRouteSharesAuthAndCircuitBreaker(t *testing.T) {
 
 	// MCP get_status reflects tripped breaker immediately
 	statusReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_status"}}`))
+	statusReq.Header.Set("Content-Type", "application/json")
 	statusReq.RemoteAddr = "100.64.0.10:54321"
 	statusReq.Header.Set("Authorization", "Bearer "+apiKey)
 	statusRec := httptest.NewRecorder()
@@ -68,6 +81,7 @@ func TestMCPRouteSharesAuthAndCircuitBreaker(t *testing.T) {
 
 	// MCP check_name with expert=true is rejected immediately by breaker
 	checkReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check_name","arguments":{"name":"infer","expert":true}}}`))
+	checkReq.Header.Set("Content-Type", "application/json")
 	checkReq.RemoteAddr = "100.64.0.10:54321"
 	checkReq.Header.Set("Authorization", "Bearer "+apiKey)
 	checkRec := httptest.NewRecorder()
