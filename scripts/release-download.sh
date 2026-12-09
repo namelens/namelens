@@ -23,24 +23,34 @@ die() {
 TAG="${1:-${NAMELENS_NAMELENS_RELEASE_TAG:-}}"
 DEST_DIR="${2:-dist/release}"
 RUN_ID="${NAMELENS_NAMELENS_RELEASE_RUN_ID:-}"
+RUN_ATTEMPT="${NAMELENS_NAMELENS_RELEASE_RUN_ATTEMPT:-}"
 
 [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
-    die "usage: $0 vX.Y.Z [dest_dir] (with NAMELENS_NAMELENS_RELEASE_RUN_ID set)"
+    die "usage: $0 vX.Y.Z [dest_dir] (with NAMELENS_NAMELENS_RELEASE_RUN_ID and NAMELENS_NAMELENS_RELEASE_RUN_ATTEMPT set)"
 [[ "$RUN_ID" =~ ^[0-9]+$ ]] ||
-    die 'NAMELENS_NAMELENS_RELEASE_RUN_ID is required (run `make release-find-run`)'
+    die 'NAMELENS_NAMELENS_RELEASE_RUN_ID is required (run `eval "$(make -s release-find-run)"`)'
+[[ "$RUN_ATTEMPT" =~ ^[0-9]+$ ]] ||
+    die 'NAMELENS_NAMELENS_RELEASE_RUN_ATTEMPT is required (run `eval "$(make -s release-find-run)"`)'
 
 [[ "$(git cat-file -t "refs/tags/$TAG" 2> /dev/null || true)" == tag ]] ||
     die "annotated tag $TAG not found locally"
 tag_commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
 
-run_json="$(release_gh api "repos/namelens/namelens/actions/runs/${RUN_ID}")" ||
-    die "unable to fetch workflow run ${RUN_ID}"
-jq -e --arg tag "$TAG" --arg sha "$tag_commit" '
-  .head_branch == $tag and .head_sha == $sha and .status == "completed" and .conclusion == "success"
+run_json="$(release_gh api "repos/namelens/namelens/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}")" ||
+    die "unable to fetch workflow run ${RUN_ID} attempt ${RUN_ATTEMPT}"
+jq -e --arg tag "$TAG" --arg sha "$tag_commit" --argjson attempt "$RUN_ATTEMPT" '
+  .path == ".github/workflows/release.yml"
+  and .event == "push"
+  and .repository.full_name == "namelens/namelens"
+  and .head_branch == $tag
+  and .head_sha == $sha
+  and .run_attempt == $attempt
+  and .status == "completed"
+  and .conclusion == "success"
 ' <<< "$run_json" > /dev/null ||
-    die "workflow run ${RUN_ID} does not match verified tag ${TAG} (${tag_commit}) or did not succeed"
+    die "workflow run ${RUN_ID} attempt ${RUN_ATTEMPT} failed release.yml/push/tag/commit/success verification"
 
-pkg_output="$(python3 "${SCRIPT_DIR}/release-assets.py" --list-role package)"
+pkg_output="$(python3 "${SCRIPT_DIR}/release-assets.py" --commit "${tag_commit}" --list-role package)"
 packages=()
 while IFS= read -r pkg; do
     [[ -n "$pkg" ]] && packages+=("$pkg")
@@ -50,14 +60,20 @@ done <<< "$pkg_output"
 mkdir -p "${DEST_DIR}"
 [[ ! -L "${DEST_DIR}" ]] || die "destination must not be a symlink: ${DEST_DIR}"
 
+# Download and validate the complete artifact set in temp staging BEFORE mutating DEST_DIR.
 stage_tmp="$(mktemp -d)"
 trap 'rm -rf "$stage_tmp"' EXIT
 
-echo "→ Downloading ${#packages[@]} verified CI artifact(s) from run ${RUN_ID} for ${TAG}..."
+echo "→ Downloading ${#packages[@]} verified CI artifact(s) from run ${RUN_ID} (attempt ${RUN_ATTEMPT}) for ${TAG}..."
 for pkg in "${packages[@]}"; do
     release_gh run download "${RUN_ID}" --repo namelens/namelens --name "${pkg}" --dir "${stage_tmp}/${pkg}"
-    [[ -f "${stage_tmp}/${pkg}/${pkg}" && ! -L "${stage_tmp}/${pkg}/${pkg}" ]] ||
-        die "downloaded artifact ${pkg} missing expected binary ${pkg}"
+    [[ -f "${stage_tmp}/${pkg}/${pkg}" && -s "${stage_tmp}/${pkg}/${pkg}" && ! -L "${stage_tmp}/${pkg}/${pkg}" ]] ||
+        die "downloaded artifact ${pkg} missing expected non-empty binary ${pkg}"
+done
+
+# All packages verified in temp staging: invalidate any stale manifests/signatures, then promote all.
+rm -f "${DEST_DIR}/SHA256SUMS" "${DEST_DIR}/SHA256SUMS."* "${DEST_DIR}/SHA512SUMS" "${DEST_DIR}/SHA512SUMS."*
+for pkg in "${packages[@]}"; do
     [[ ! -L "${DEST_DIR}/${pkg}" ]] || die "destination file must not be a symlink: ${DEST_DIR}/${pkg}"
     cp "${stage_tmp}/${pkg}/${pkg}" "${DEST_DIR}/${pkg}"
 done

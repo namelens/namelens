@@ -6,12 +6,23 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_WF = ROOT / ".github" / "workflows" / "release.yml"
+REQUIRED_VERIFY_MARKERS = (
+    "ci-install-decernor.sh",
+    "release-restore-tag-ref.sh",
+    "release-guard-tag-version.sh",
+    "verify-pinned-tag.sh",
+    "release-verify-committed-anchors.sh",
+)
+FORBIDDEN_BUILD_IF_RE = re.compile(
+    r"\b(?:always|failure|cancelled)\s*\(", re.IGNORECASE
+)
 
 
 def parse_yaml(path: pathlib.Path) -> object:
@@ -68,7 +79,32 @@ def check_workflow(path: pathlib.Path) -> list[str]:
             continue
         check_permissions(f"jobs.{job_id}", job.get("permissions"), errors)
 
-        if job_id != "verify-signature":
+        if job.get("continue-on-error") is True:
+            errors.append(f"jobs.{job_id}: continue-on-error must not be true")
+
+        steps = job.get("steps")
+        if not isinstance(steps, list) or not steps:
+            errors.append(f"jobs.{job_id}: must define at least one step")
+            steps = []
+
+        if job_id == "verify-signature":
+            if isinstance(job.get("if"), str) and FORBIDDEN_BUILD_IF_RE.search(
+                job["if"]
+            ):
+                errors.append(
+                    "jobs.verify-signature: forbidden status function in if condition"
+                )
+            combined_run = "\n".join(
+                s.get("run", "")
+                for s in steps
+                if isinstance(s, dict) and isinstance(s.get("run"), str)
+            )
+            for marker in REQUIRED_VERIFY_MARKERS:
+                if marker not in combined_run:
+                    errors.append(
+                        f"jobs.verify-signature: missing required verification step {marker!r}"
+                    )
+        else:
             needs = job.get("needs")
             needs_list = (
                 [needs]
@@ -79,29 +115,37 @@ def check_workflow(path: pathlib.Path) -> list[str]:
                 errors.append(
                     f"jobs.{job_id}: must depend on verify-signature via needs"
                 )
+            if isinstance(job.get("if"), str) and FORBIDDEN_BUILD_IF_RE.search(
+                job["if"]
+            ):
+                errors.append(
+                    f"jobs.{job_id}: if condition must not bypass dependency failure ({job['if']!r})"
+                )
 
-        steps = job.get("steps")
-        if isinstance(steps, list):
-            for idx, step in enumerate(steps):
-                if not isinstance(step, dict):
-                    continue
-                uses = step.get("uses")
-                if isinstance(uses, str) and "gh-release" in uses.lower():
-                    errors.append(
-                        f"jobs.{job_id}.steps[{idx}]: forbidden release-publishing action {uses!r}"
-                    )
-                run = step.get("run")
-                if isinstance(run, str):
-                    lowered = run.lower()
-                    for forbidden in (
-                        "gh release create",
-                        "gh release upload",
-                        "gh release edit",
-                    ):
-                        if forbidden in lowered:
-                            errors.append(
-                                f"jobs.{job_id}.steps[{idx}]: forbidden release mutation command {forbidden!r}"
-                            )
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            if step.get("continue-on-error") is True:
+                errors.append(
+                    f"jobs.{job_id}.steps[{idx}]: continue-on-error must not be true"
+                )
+            uses = step.get("uses")
+            if isinstance(uses, str) and "gh-release" in uses.lower():
+                errors.append(
+                    f"jobs.{job_id}.steps[{idx}]: forbidden release-publishing action {uses!r}"
+                )
+            run = step.get("run")
+            if isinstance(run, str):
+                lowered = run.lower()
+                for forbidden in (
+                    "gh release create",
+                    "gh release upload",
+                    "gh release edit",
+                ):
+                    if forbidden in lowered:
+                        errors.append(
+                            f"jobs.{job_id}.steps[{idx}]: forbidden release mutation command {forbidden!r}"
+                        )
 
     return errors
 

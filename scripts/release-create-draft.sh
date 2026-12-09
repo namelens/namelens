@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Maintainer-only: create a draft GitHub Release for a verified tag and attach
-# the declared package binaries (PDR-0010). Does NOT publish.
+# Maintainer-only: create a draft GitHub Release for a verified signed tag and
+# attach the declared package binaries (PDR-0010). Does NOT publish.
 set -euo pipefail
 for _git_var in $(compgen -e); do
     case "$_git_var" in
@@ -29,16 +29,20 @@ SOURCE_DIR="${2:-dist/release}"
 [[ -d "${SOURCE_DIR}" && ! -L "${SOURCE_DIR}" ]] ||
     die "source dir not found: ${SOURCE_DIR}"
 
-# Refuse if remote tag does not exist as an annotated tag
-remote_type="$(release_gh api "repos/namelens/namelens/git/ref/tags/${TAG}" --jq '.object.type // empty' 2> /dev/null || true)"
-[[ "$remote_type" == tag ]] || die "remote annotated tag ${TAG} not found on namelens/namelens"
+# Verify signed tag against committed pins and bind local + remote annotated tag objects
+NAMELENS_NAMELENS_RELEASE_TAG="${TAG}" "${SCRIPT_DIR}/verify-pinned-tag.sh" --published
+local_tag_obj="$(git rev-parse "refs/tags/${TAG}")"
+tag_commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+remote_tag_obj="$(release_gh api "repos/namelens/namelens/git/ref/tags/${TAG}" --jq 'select(.object.type == "tag") | .object.sha' 2> /dev/null || true)"
+[[ -n "$remote_tag_obj" && "$remote_tag_obj" == "$local_tag_obj" ]] ||
+    die "remote annotated tag object (${remote_tag_obj:-absent}) differs from local (${local_tag_obj})"
 
-# Refuse if a release already exists (draft or published) — recovery requires explicit action
-if release_gh release view "${TAG}" --repo namelens/namelens > /dev/null 2>&1; then
-    die "release ${TAG} already exists on namelens/namelens; inspect or recover explicitly before retrying"
-fi
+# Refuse if any release (draft or published) already exists for this tag
+existing_count="$(release_gh api "repos/namelens/namelens/releases?per_page=100" --jq --arg tag "$TAG" '[.[] | select(.tag_name == $tag)] | length')"
+[[ "$existing_count" == "0" ]] ||
+    die "release ${TAG} already exists on namelens/namelens (count=${existing_count}); inspect or recover explicitly before retrying"
 
-pkg_output="$(python3 "${SCRIPT_DIR}/release-assets.py" --list-role package)"
+pkg_output="$(python3 "${SCRIPT_DIR}/release-assets.py" --commit "${tag_commit}" --list-role package)"
 packages=()
 while IFS= read -r pkg; do
     [[ -n "$pkg" ]] && packages+=("${SOURCE_DIR}/${pkg}")
@@ -46,7 +50,7 @@ done <<< "$pkg_output"
 [[ "${#packages[@]}" -gt 0 ]] || die 'no package assets declared'
 
 for f in "${packages[@]}"; do
-    [[ -f "$f" && ! -L "$f" ]] || die "declared package asset missing: $f"
+    [[ -f "$f" && -s "$f" && ! -L "$f" ]] || die "declared package asset missing: $f"
 done
 
 notes_file="${SOURCE_DIR}/release-notes-${TAG}.md"

@@ -27,7 +27,6 @@ python3 scripts/check-release-workflow-readonly.py .github/workflows/release.yml
     fail "repo release.yml failed read-only check"
 echo "  [ok] repo release.yml satisfies PDR-0010 read-only posture"
 
-# Negative control: contents: write at job level
 cat > "$work/write-job.yml" << 'YAML'
 name: Release
 permissions:
@@ -36,17 +35,23 @@ jobs:
   verify-signature:
     permissions:
       contents: read
-    steps: []
+    steps:
+      - run: |
+          ./scripts/ci-install-decernor.sh
+          ./scripts/release-restore-tag-ref.sh
+          ./scripts/release-guard-tag-version.sh
+          ./scripts/verify-pinned-tag.sh
+          ./scripts/release-verify-committed-anchors.sh
   publish:
     needs: verify-signature
     permissions:
       contents: write
-    steps: []
+    steps:
+      - run: echo ok
 YAML
 expect_fail "job with contents: write" python3 scripts/check-release-workflow-readonly.py "$work/write-job.yml"
 
-# Negative control: gh-release action in read-only job
-cat > "$work/gh-release-action.yml" << 'YAML'
+cat > "$work/continue-err.yml" << 'YAML'
 name: Release
 permissions:
   contents: read
@@ -54,18 +59,24 @@ jobs:
   verify-signature:
     permissions:
       contents: read
-    steps: []
+    steps:
+      - continue-on-error: true
+        run: |
+          ./scripts/ci-install-decernor.sh
+          ./scripts/release-restore-tag-ref.sh
+          ./scripts/release-guard-tag-version.sh
+          ./scripts/verify-pinned-tag.sh
+          ./scripts/release-verify-committed-anchors.sh
   build:
     needs: verify-signature
     permissions:
       contents: read
     steps:
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
+      - run: echo ok
 YAML
-expect_fail "softprops/action-gh-release in release.yml" python3 scripts/check-release-workflow-readonly.py "$work/gh-release-action.yml"
+expect_fail "verify-signature step with continue-on-error: true" python3 scripts/check-release-workflow-readonly.py "$work/continue-err.yml"
 
-# Negative control: build job missing needs: verify-signature
-cat > "$work/no-needs.yml" << 'YAML'
+cat > "$work/always-build.yml" << 'YAML'
 name: Release
 permissions:
   contents: read
@@ -73,16 +84,24 @@ jobs:
   verify-signature:
     permissions:
       contents: read
-    steps: []
+    steps:
+      - run: |
+          ./scripts/ci-install-decernor.sh
+          ./scripts/release-restore-tag-ref.sh
+          ./scripts/release-guard-tag-version.sh
+          ./scripts/verify-pinned-tag.sh
+          ./scripts/release-verify-committed-anchors.sh
   build:
+    needs: verify-signature
+    if: always()
     permissions:
       contents: read
-    steps: []
+    steps:
+      - run: echo ok
 YAML
-expect_fail "build job without needs: verify-signature" python3 scripts/check-release-workflow-readonly.py "$work/no-needs.yml"
+expect_fail "build job with if: always()" python3 scripts/check-release-workflow-readonly.py "$work/always-build.yml"
 
-# Negative control: gh release create in run step
-cat > "$work/gh-release-cmd.yml" << 'YAML'
+cat > "$work/missing-verify-step.yml" << 'YAML'
 name: Release
 permissions:
   contents: read
@@ -90,29 +109,46 @@ jobs:
   verify-signature:
     permissions:
       contents: read
-    steps: []
+    steps:
+      - run: echo skipped
   build:
     needs: verify-signature
     permissions:
       contents: read
     steps:
-      - run: gh release create v0.2.7
+      - run: echo ok
 YAML
-expect_fail "gh release create in run step" python3 scripts/check-release-workflow-readonly.py "$work/gh-release-cmd.yml"
+expect_fail "verify-signature missing required verification steps" python3 scripts/check-release-workflow-readonly.py "$work/missing-verify-step.yml"
 
-echo "=== 2. release-upload-provenance.sh never undrafts ==="
+echo "=== 2. verify-checksums.sh exact declared package coverage ==="
+mkdir -p "$work/partial"
+echo "a" > "$work/partial/namelens-linux-amd64"
+echo "b" > "$work/partial/namelens-linux-arm64"
+echo "c" > "$work/partial/namelens-darwin-arm64"
+if command -v sha256sum > /dev/null 2>&1; then
+    (cd "$work/partial" && sha256sum -- namelens-linux-amd64 namelens-linux-arm64 > SHA256SUMS && sha512sum -- namelens-linux-amd64 namelens-linux-arm64 > SHA512SUMS)
+else
+    (cd "$work/partial" && shasum -a 256 -- namelens-linux-amd64 namelens-linux-arm64 > SHA256SUMS && shasum -a 512 -- namelens-linux-amd64 namelens-linux-arm64 > SHA512SUMS)
+fi
+expect_fail "partial manifest missing namelens-darwin-arm64" ./scripts/verify-checksums.sh "$work/partial"
+
+./scripts/generate-checksums.sh "$work/partial" namelens > /dev/null
+./scripts/verify-checksums.sh "$work/partial" > /dev/null || fail "complete manifest rejected"
+echo "  [ok] verify-checksums enforces exact declared package coverage"
+
+echo "=== 3. release-upload-provenance.sh never undrafts ==="
 if grep -qE -- '--draft=false|gh release edit' scripts/release-upload-provenance.sh; then
     fail "release-upload-provenance.sh must not undraft or edit release state"
 fi
 echo "  [ok] release-upload-provenance.sh leaves release as draft"
 
-echo "=== 3. release-verify-signatures.sh fail-closed negative controls ==="
+echo "=== 4. release-verify-signatures.sh fail-closed negative controls ==="
 mkdir -p "$work/incomplete"
 if [[ -n "${NAMELENS_NAMELENS_DECERNOR_BIN:-}" ]]; then
     expect_fail "incomplete release directory" ./scripts/release-verify-signatures.sh "$work/incomplete"
 fi
 
-echo "=== 4. bash syntax checks on all PDR-0010 scripts ==="
+echo "=== 5. bash syntax checks on all PDR-0010 scripts ==="
 for s in \
     scripts/release-find-run.sh \
     scripts/release-download.sh \
@@ -121,9 +157,11 @@ for s in \
     scripts/release-upload-provenance.sh \
     scripts/release-publish.sh \
     scripts/release-record-anchor.sh \
-    scripts/release-stage-published.sh; do
+    scripts/release-stage-published.sh \
+    scripts/verify-checksums.sh \
+    scripts/sign-release-manifests.sh; do
     bash -n "$s" || fail "syntax error in $s"
 done
-echo "  [ok] all 8 PDR-0010 shell scripts pass bash -n"
+echo "  [ok] all 10 PDR-0010 shell scripts pass bash -n"
 
 echo "✅ All PDR-0010 release tooling checks passed"

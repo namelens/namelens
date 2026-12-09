@@ -359,7 +359,8 @@ release-clean: ## Clean dist/release and dist/published staging
 release-record-anchor: release-guard-tag-version ## Verify published signed tag and record external ceremony anchor
 	@./scripts/release-record-anchor.sh
 
-release-find-run: release-guard-tag-version ## Print NAMELENS_NAMELENS_RELEASE_RUN_ID for the verified tagged workflow run
+release-find-run: ## Print NAMELENS_NAMELENS_RELEASE_RUN_ID and ATTEMPT for the verified tagged workflow run
+	@NAMELENS_NAMELENS_RELEASE_TAG="$(NAMELENS_NAMELENS_RELEASE_TAG)" ./scripts/release-guard-tag-version.sh >&2
 	@./scripts/release-find-run.sh
 
 release-download: release-guard-tag-version ## Download CI-built package artifacts from verified Release workflow run
@@ -383,8 +384,8 @@ release-verify-keys: ## Verify staged public keys are present and public-only
 	@./scripts/verify-minisign-public-key.sh "$(DIST_RELEASE)/$(BINARY_NAME)-minisign.pub"
 	@./scripts/verify-public-key.sh "$(DIST_RELEASE)/$(BINARY_NAME)-release-signing-key.asc"
 
-release-verify-signatures: ## Fail-closed verification of all four manifest signatures and staged anchors
-	@./scripts/release-verify-signatures.sh "$(DIST_RELEASE)"
+release-verify-signatures: release-guard-tag-version ## Fail-closed verification of all four manifest signatures and staged anchors
+	@./scripts/release-verify-signatures.sh --tag "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"
 
 release-notes: release-guard-tag-version ## Copy docs/releases/vX.Y.Z.md into dist/release
 	@notes_src="docs/releases/$(NAMELENS_NAMELENS_RELEASE_TAG).md"; \
