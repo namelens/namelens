@@ -30,8 +30,21 @@ func AuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 				return
 			}
 
-			// Check for provided API key
-			providedKey := r.Header.Get("X-API-Key")
+			// Check for provided API key via X-API-Key or Authorization: Bearer
+			xAPIKey := r.Header.Get("X-API-Key")
+			bearerKey, bearerMalformed := extractBearerToken(r.Header.Get("Authorization"))
+			if bearerMalformed {
+				writeErrorResponse(w, http.StatusUnauthorized, "unauthorized", "invalid Authorization header")
+				return
+			}
+			if xAPIKey != "" && bearerKey != "" && subtle.ConstantTimeCompare([]byte(xAPIKey), []byte(bearerKey)) != 1 {
+				writeErrorResponse(w, http.StatusUnauthorized, "unauthorized", "conflicting API key headers")
+				return
+			}
+			providedKey := xAPIKey
+			if providedKey == "" {
+				providedKey = bearerKey
+			}
 
 			// If a key is provided, always validate it (even from localhost)
 			// This helps catch configuration errors during local development
@@ -54,6 +67,20 @@ func AuthMiddleware(cfg AuthConfig) func(http.Handler) http.Handler {
 			writeErrorResponse(w, http.StatusUnauthorized, "unauthorized", "API key required for non-localhost requests")
 		})
 	}
+}
+
+// extractBearerToken extracts a Bearer token from an Authorization header.
+// Returns ("", false) if the header is empty, ("", true) if non-empty and not
+// a valid "Bearer <token>" scheme, or (token, false) on success.
+func extractBearerToken(header string) (string, bool) {
+	if strings.TrimSpace(header) == "" {
+		return "", false
+	}
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+		return "", true
+	}
+	return parts[1], false
 }
 
 // isLocalhost checks if the request originated from localhost.

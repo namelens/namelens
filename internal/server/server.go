@@ -17,13 +17,18 @@ import (
 	servermw "github.com/namelens/namelens/internal/server/middleware"
 )
 
+// DefaultWriteTimeout accommodates long-running naming checks and expert calls.
+const DefaultWriteTimeout = 240 * time.Second
+
 // Server represents the HTTP server
 type Server struct {
-	router    *chi.Mux
-	server    *http.Server
-	host      string
-	port      int
-	apiServer *api.Server
+	router           *chi.Mux
+	server           *http.Server
+	host             string
+	port             int
+	writeTimeout     time.Duration
+	inferenceBreaker *InferenceBreaker
+	apiServer        *api.Server
 }
 
 // New creates a new HTTP server instance (without control plane API)
@@ -64,10 +69,12 @@ func NewWithAPI(host string, port int, version string, authConfig api.AuthConfig
 	}
 
 	s := &Server{
-		router:    r,
-		host:      host,
-		port:      port,
-		apiServer: apiServer,
+		router:           r,
+		host:             host,
+		port:             port,
+		writeTimeout:     DefaultWriteTimeout,
+		inferenceBreaker: NewInferenceBreaker(),
+		apiServer:        apiServer,
 	}
 
 	// Ensure handlers use the centralized error responder
@@ -80,6 +87,26 @@ func NewWithAPI(host string, port int, version string, authConfig api.AuthConfig
 	return s
 }
 
+// InferenceBreaker returns the server's live AI inference circuit breaker.
+func (s *Server) InferenceBreaker() *InferenceBreaker {
+	return s.inferenceBreaker
+}
+
+// SetWriteTimeout overrides the HTTP server write timeout (must be > 0).
+func (s *Server) SetWriteTimeout(d time.Duration) {
+	if d > 0 {
+		s.writeTimeout = d
+	}
+}
+
+// WriteTimeout returns the configured HTTP server write timeout.
+func (s *Server) WriteTimeout() time.Duration {
+	if s.writeTimeout <= 0 {
+		return DefaultWriteTimeout
+	}
+	return s.writeTimeout
+}
+
 // Start starts the HTTP server
 func (s *Server) Start() error {
 	addr := fmt.Sprintf("%s:%d", s.host, s.port)
@@ -88,7 +115,7 @@ func (s *Server) Start() error {
 		Addr:         addr,
 		Handler:      s.router,
 		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
+		WriteTimeout: s.WriteTimeout(),
 		IdleTimeout:  120 * time.Second,
 	}
 

@@ -12,8 +12,9 @@ import (
 
 // Server implements the ServerInterface for the control plane API.
 type Server struct {
-	orchestrator *engine.Orchestrator
-	version      string
+	orchestrator      *engine.Orchestrator
+	version           string
+	inferenceDisabled func() bool
 }
 
 // Ensure Server implements ServerInterface at compile time.
@@ -25,6 +26,17 @@ func NewServer(orchestrator *engine.Orchestrator, version string) *Server {
 		orchestrator: orchestrator,
 		version:      version,
 	}
+}
+
+// SetInferenceDisabledFunc configures a live circuit-breaker predicate checked
+// whenever a caller requests AI inference (expert=true).
+func (s *Server) SetInferenceDisabledFunc(fn func() bool) {
+	s.inferenceDisabled = fn
+}
+
+// IsInferenceDisabled reports whether AI inference is currently disabled.
+func (s *Server) IsInferenceDisabled() bool {
+	return s.inferenceDisabled != nil && s.inferenceDisabled()
 }
 
 // GetHealth returns the server health status.
@@ -86,6 +98,10 @@ func (s *Server) CheckName(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "name exceeds maximum length of 63 characters")
 		return
 	}
+	if req.Expert != nil && *req.Expert && s.IsInferenceDisabled() {
+		writeErrorJSON(w, http.StatusServiceUnavailable, "inference_disabled", "AI inference is currently disabled by server circuit breaker")
+		return
+	}
 
 	// Build profile from request
 	profile, err := s.buildProfile(req.Profile, req.Tlds, req.Registries, req.Handles)
@@ -137,6 +153,10 @@ func (s *Server) CompareCandidates(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Names) > 10 {
 		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "maximum 10 names for comparison")
+		return
+	}
+	if req.Expert != nil && *req.Expert && s.IsInferenceDisabled() {
+		writeErrorJSON(w, http.StatusServiceUnavailable, "inference_disabled", "AI inference is currently disabled by server circuit breaker")
 		return
 	}
 
