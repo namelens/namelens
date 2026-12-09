@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,13 +26,14 @@ import (
 )
 
 var (
-	serverPort  int
-	serverHost  string
-	serverBind  string
-	generateKey bool
-	apiKeyFlag  string
-	daemonMode  bool
-	envFile     string
+	serverPort           int
+	serverHost           string
+	serverBind           string
+	generateKey          bool
+	apiKeyFlag           string
+	allowUnauthenticated bool
+	daemonMode           bool
+	envFile              string
 )
 
 // signalHealthChecker implements HealthChecker for signal system
@@ -144,6 +146,9 @@ Authentication:
 			if apiKeyFlag != "" {
 				daemonArgs = append(daemonArgs, "--api-key", apiKeyFlag)
 			}
+			if allowUnauthenticated {
+				daemonArgs = append(daemonArgs, "--allow-unauthenticated")
+			}
 			if envFile != "" {
 				daemonArgs = append(daemonArgs, "--env-file", envFile)
 			}
@@ -169,19 +174,32 @@ Authentication:
 		logLevel := viper.GetString("logging.level")
 		observability.InitServerLogger(identity.BinaryName, logLevel, namespace)
 
-		// Warn if binding to non-localhost
-		if serverHost != "localhost" && serverHost != "127.0.0.1" && serverHost != "::1" {
-			observability.ServerLogger.Warn("Server bound to network interface - exposed to network",
-				zap.String("host", serverHost),
-				zap.Int("port", serverPort))
-			fmt.Fprintf(os.Stderr, "\nWARNING: Server bound to %s:%d - exposed to network\n", serverHost, serverPort)
-			fmt.Fprintln(os.Stderr, "         Use a reverse proxy (nginx, caddy, cloudflared) for production")
-		}
-
 		// Load API key from environment or flag
 		controlPlaneAPIKey := apiKeyFlag
 		if controlPlaneAPIKey == "" {
 			controlPlaneAPIKey = os.Getenv("NAMELENS_CONTROL_PLANE_API_KEY")
+		}
+
+		// Fail-closed: refuse non-loopback bind without API key unless explicitly allowed
+		allowUnauthEffective := allowUnauthenticated || parseTruthyEnv(os.Getenv("NAMELENS_ALLOW_UNAUTHENTICATED"))
+		if err := validateServeAuthPolicy(serverHost, controlPlaneAPIKey, allowUnauthEffective); err != nil {
+			return errwrap.NewConfigInvalidError(err.Error())
+		}
+
+		writeTimeout, err := resolveServerWriteTimeout(os.Getenv("NAMELENS_SERVER_WRITE_TIMEOUT"))
+		if err != nil {
+			return errwrap.NewConfigInvalidError(err.Error())
+		}
+
+		// Warn if binding to non-localhost
+		if !isLoopbackHost(serverHost) {
+			observability.ServerLogger.Warn("Server bound to network interface - exposed to network",
+				zap.String("host", serverHost),
+				zap.Int("port", serverPort),
+				zap.Bool("api_key_configured", controlPlaneAPIKey != ""),
+				zap.Bool("allow_unauthenticated", allowUnauthEffective))
+			fmt.Fprintf(os.Stderr, "\nWARNING: Server bound to %s:%d - exposed to network\n", serverHost, serverPort)
+			fmt.Fprintln(os.Stderr, "         Ensure this host is reachable only on a private network or behind an authenticating proxy")
 		}
 
 		metricsPort := viper.GetInt("metrics.port")
@@ -223,8 +241,12 @@ Authentication:
 		}
 		defer dataStore.Close() // nolint:errcheck // best-effort cleanup; errors logged internally
 
-		// Get config for orchestrator
+		// Get config for orchestrator and apply server-side inference kill switch
 		cfg := config.GetConfig()
+		if parseTruthyEnv(os.Getenv("NAMELENS_DISABLE_INFERENCE")) {
+			cfg.Expert.Enabled = false
+			observability.ServerLogger.Info("AI inference disabled via NAMELENS_DISABLE_INFERENCE kill switch")
+		}
 
 		// Build orchestrator for control plane API
 		orchestrator := buildOrchestrator(cfg, dataStore, true)
@@ -235,6 +257,10 @@ Authentication:
 			AllowLocalhost: true,
 		}
 		srv := server.NewWithAPI(serverHost, serverPort, versionInfo.Version, apiConfig, orchestrator)
+		srv.SetWriteTimeout(writeTimeout)
+		if parseTruthyEnv(os.Getenv("NAMELENS_DISABLE_INFERENCE")) {
+			srv.InferenceBreaker().Set(true, "env", "NAMELENS_DISABLE_INFERENCE")
+		}
 
 		// Set app identity for handlers
 		handlers.SetAppIdentity(identity)
@@ -335,6 +361,51 @@ Authentication:
 	},
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.Trim(strings.ToLower(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func parseTruthyEnv(val string) bool {
+	switch strings.TrimSpace(strings.ToLower(val)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateServeAuthPolicy(host, apiKey string, allowUnauth bool) error {
+	if isLoopbackHost(host) {
+		return nil
+	}
+	if strings.TrimSpace(apiKey) != "" || allowUnauth {
+		return nil
+	}
+	return fmt.Errorf("refusing to bind non-loopback host %q without API key; set NAMELENS_CONTROL_PLANE_API_KEY or pass --allow-unauthenticated (private network only)", host)
+}
+
+func resolveServerWriteTimeout(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return server.DefaultWriteTimeout, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("invalid NAMELENS_SERVER_WRITE_TIMEOUT %q: %w", raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("NAMELENS_SERVER_WRITE_TIMEOUT must be positive, got %s", d)
+	}
+	return d, nil
+}
+
 // loadEnvFiles loads environment variables from .env files.
 // If envFileFlag is set, only that file is loaded.
 // Otherwise, loads from XDG config dir and current working directory.
@@ -380,6 +451,7 @@ func init() {
 	serveCmd.Flags().StringVar(&serverBind, "bind", "", "bind address (host:port, overrides --host and --port)")
 	serveCmd.Flags().BoolVar(&generateKey, "generate-key", false, "generate a new API key and exit")
 	serveCmd.Flags().StringVar(&apiKeyFlag, "api-key", "", "API key for control plane authentication")
+	serveCmd.Flags().BoolVar(&allowUnauthenticated, "allow-unauthenticated", false, "allow non-loopback bind without API key (private network / tailnet only)")
 	serveCmd.Flags().BoolVarP(&daemonMode, "daemon", "d", false, "run server in background (daemon mode)")
 	serveCmd.Flags().StringVarP(&envFile, "env-file", "e", "", "load environment variables from file")
 

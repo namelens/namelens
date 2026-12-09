@@ -1,0 +1,24 @@
+# Fly.io + Tailscale-on-Fly template (copy to fly.toml outside git or fill via CLI flags).
+# No [http_service] or [[services]] blocks: this app exposes ZERO public ingress.
+
+app = "<YOUR_FLY_APP_NAME>"
+primary_region = "<YOUR_FLY_REGION>"
+
+[build]
+  dockerfile = "deploy/Dockerfile"
+  build-target = "fly-tailscale"
+
+[env]
+  XDG_DATA_HOME = "/data"
+  NAMELENS_SERVER_WRITE_TIMEOUT = "240s"
+  NAMELENS_DISABLE_INFERENCE = "0"
+  TS_HOSTNAME = "<YOUR_TAILSCALE_HOSTNAME>"
+  TS_SERVE_HTTPS = "1"
+
+[mounts]
+  source = "namelens_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

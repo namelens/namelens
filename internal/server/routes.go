@@ -38,6 +38,7 @@ func (s *Server) registerAPIRoutes(authConfig api.AuthConfig) {
 	if s.apiServer == nil {
 		return
 	}
+	s.apiServer.SetInferenceDisabledFunc(s.inferenceBreaker.Disabled)
 
 	// Mount API routes with authentication middleware
 	s.router.Group(func(r chi.Router) {
@@ -89,14 +90,16 @@ func (s *Server) registerAdminEndpoint() {
 		Manager:   nil, // use default global manager
 	})
 
-	// Register admin endpoint
+	// Register admin endpoints (signal + live inference circuit breaker)
 	s.router.Post("/admin/signal", handler.ServeHTTP)
+	s.router.Get("/admin/inference", s.handleAdminInferenceGet(adminToken))
+	s.router.Post("/admin/inference", s.handleAdminInferencePost(adminToken))
 
 	if logger != nil {
-		logger.Info("Admin signal endpoint enabled",
-			zap.String("path", "/admin/signal"),
+		logger.Info("Admin endpoints enabled",
+			zap.Strings("paths", []string{"/admin/signal", "/admin/inference"}),
 			zap.String("auth", "bearer token"),
 			zap.String("rate_limit", "10/min, burst 5"))
-		logger.Warn("Admin endpoint enabled - ensure this server is not exposed to public internet")
+		logger.Warn("Admin endpoints enabled - ensure this server is not exposed to public internet")
 	}
 }
