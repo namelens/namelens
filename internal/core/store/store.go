@@ -121,11 +121,15 @@ func buildSQLiteDSN(cfg config.StoreConfig) (string, error) {
 }
 
 func validateFileURI(raw string) (string, error) {
-	parsed, err := url.Parse(raw)
+	// Canonicalize scheme to lowercase "file:" because modernc.org/sqlite checks
+	// the "file:" prefix case-sensitively.
+	canonical := "file:" + raw[len("file:"):]
+
+	parsed, err := url.Parse(canonical)
 	if err != nil {
 		return "", fmt.Errorf("invalid sqlite file uri: %w", err)
 	}
-	if !strings.EqualFold(parsed.Scheme, "file") {
+	if parsed.Scheme != "file" {
 		return "", fmt.Errorf("unsupported sqlite uri scheme: %s", parsed.Scheme)
 	}
 	if parsed.Host != "" && parsed.Host != "localhost" {
@@ -140,12 +144,14 @@ func validateFileURI(raw string) (string, error) {
 		return "", fmt.Errorf("invalid sqlite file uri query: %w", err)
 	}
 	for key := range query {
-		if _, ok := allowedSQLiteURIParams[strings.ToLower(key)]; !ok {
+		// SQLite URI parameter names are case-sensitive; reject non-canonical casing
+		// rather than letting SQLite silently ignore parameters like MODE=ro.
+		if _, ok := allowedSQLiteURIParams[key]; !ok {
 			return "", fmt.Errorf("disallowed sqlite uri query parameter: %s", key)
 		}
 	}
 
-	localPath, err := extractFilePath(raw)
+	localPath, err := extractFilePath(canonical)
 	if err != nil {
 		return "", err
 	}
@@ -158,7 +164,7 @@ func validateFileURI(raw string) (string, error) {
 		}
 	}
 
-	return raw, nil
+	return canonical, nil
 }
 
 func escapeSQLiteURIPath(cleaned string) string {

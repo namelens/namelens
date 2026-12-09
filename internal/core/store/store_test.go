@@ -42,10 +42,20 @@ func TestBuildSQLiteDSN(t *testing.T) {
 		require.Equal(t, "file:./namelens.db?cache=shared&mode=rwc", dsn)
 	})
 
+	t.Run("FileURICanonicalizesScheme", func(t *testing.T) {
+		cfg := config.StoreConfig{Path: "FILE:./namelens.db?mode=ro"}
+
+		dsn, err := buildSQLiteDSN(cfg)
+		require.NoError(t, err)
+		require.Equal(t, "file:./namelens.db?mode=ro", dsn)
+	})
+
 	t.Run("FileURIDisallowedParamsRejected", func(t *testing.T) {
 		cases := []string{
 			"file:./namelens.db?_pragma=journal_mode(DELETE)",
 			"file:./namelens.db?_PRAGMA=busy_timeout(1)",
+			"file:./namelens.db?MODE=ro",
+			"file:./namelens.db?Cache=shared",
 			"file:./namelens.db?unknown_param=1",
 			"file:./namelens.db#fragment",
 			"file://evil.example/namelens.db",

@@ -49,3 +49,27 @@ func TestOpenPlainPathWithURICharacters(t *testing.T) {
 	require.NoError(t, s.DB.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout))
 	require.GreaterOrEqual(t, busyTimeout, 5000)
 }
+
+func TestOpenUppercaseFileURIRemainsReadOnly(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ro.sqlite")
+
+	// Seed a valid SQLite file first.
+	rw, err := Open(ctx, config.StoreConfig{Driver: "sqlite", Path: dbPath})
+	require.NoError(t, err)
+	_, err = rw.DB.ExecContext(ctx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+	require.NoError(t, err)
+	require.NoError(t, rw.Close())
+
+	// Uppercase FILE: scheme must canonicalize to file: and enforce mode=ro.
+	ro, err := Open(ctx, config.StoreConfig{
+		Driver: "sqlite",
+		Path:   "FILE:" + dbPath + "?mode=ro",
+	})
+	require.NoError(t, err)
+	defer func() { _ = ro.Close() }()
+
+	_, err = ro.DB.ExecContext(ctx, "INSERT INTO t (id) VALUES (1)")
+	require.Error(t, err, "expected write to fail on read-only FILE: URI")
+}
