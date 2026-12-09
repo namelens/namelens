@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,6 +11,17 @@ import (
 	"github.com/namelens/namelens/internal/core"
 	"github.com/namelens/namelens/internal/core/engine"
 )
+
+// APIError represents a structured error from control plane operations.
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *APIError) Error() string {
+	return e.Message
+}
 
 // Server implements the ServerInterface for the control plane API.
 type Server struct {
@@ -39,6 +52,11 @@ func (s *Server) IsInferenceDisabled() bool {
 	return s.inferenceDisabled != nil && s.inferenceDisabled()
 }
 
+// Version returns the server version string.
+func (s *Server) Version() string {
+	return s.version
+}
+
 // GetHealth returns the server health status.
 // (GET /health)
 func (s *Server) GetHealth(w http.ResponseWriter, r *http.Request) {
@@ -50,9 +68,8 @@ func (s *Server) GetHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GetStatus returns server status including rate limits.
-// (GET /v1/status)
-func (s *Server) GetStatus(w http.ResponseWriter, r *http.Request) {
+// StatusData returns the current provider availability snapshot.
+func (s *Server) StatusData() StatusResponse {
 	providers := make(map[string]ProviderStatus)
 
 	// Report provider availability based on configured checkers
@@ -74,47 +91,45 @@ func (s *Server) GetStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, StatusResponse{
+	return StatusResponse{
 		Providers: providers,
-	})
+	}
 }
 
-// CheckName performs a name availability check.
-// (POST /v1/check)
-func (s *Server) CheckName(w http.ResponseWriter, r *http.Request) {
-	var req CheckRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "invalid JSON: "+err.Error())
-		return
-	}
+// GetStatus returns server status including rate limits.
+// (GET /v1/status)
+func (s *Server) GetStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.StatusData())
+}
 
+// CheckNameData executes a name availability check and returns the structured response.
+func (s *Server) CheckNameData(ctx context.Context, req CheckRequest) (CheckResponse, error) {
 	// Validate name
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "name is required")
-		return
+		return CheckResponse{}, &APIError{Status: http.StatusBadRequest, Code: "bad_request", Message: "name is required"}
 	}
 	if len(name) > 63 {
-		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "name exceeds maximum length of 63 characters")
-		return
+		return CheckResponse{}, &APIError{Status: http.StatusBadRequest, Code: "bad_request", Message: "name exceeds maximum length of 63 characters"}
 	}
 	if req.Expert != nil && *req.Expert && s.IsInferenceDisabled() {
-		writeErrorJSON(w, http.StatusServiceUnavailable, "inference_disabled", "AI inference is currently disabled by server circuit breaker")
-		return
+		return CheckResponse{}, &APIError{Status: http.StatusServiceUnavailable, Code: "inference_disabled", Message: "AI inference is currently disabled by server circuit breaker"}
 	}
 
 	// Build profile from request
 	profile, err := s.buildProfile(req.Profile, req.Tlds, req.Registries, req.Handles)
 	if err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
+		return CheckResponse{}, &APIError{Status: http.StatusBadRequest, Code: "bad_request", Message: err.Error()}
+	}
+
+	if s.orchestrator == nil {
+		return CheckResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "internal_error", Message: "orchestrator not initialized"}
 	}
 
 	// Run checks
-	results, err := s.orchestrator.Check(r.Context(), name, profile)
+	results, err := s.orchestrator.Check(ctx, name, profile)
 	if err != nil {
-		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
+		return CheckResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "internal_error", Message: err.Error()}
 	}
 
 	// Convert results
@@ -134,37 +149,53 @@ func (s *Server) CheckName(w http.ResponseWriter, r *http.Request) {
 
 	// TODO: Add expert analysis if req.Expert is true
 
-	writeJSON(w, http.StatusOK, response)
+	return response, nil
 }
 
-// CompareCandidates compares multiple name candidates.
-// (POST /v1/compare)
-func (s *Server) CompareCandidates(w http.ResponseWriter, r *http.Request) {
-	var req CompareRequest
+// CheckName performs a name availability check.
+// (POST /v1/check)
+func (s *Server) CheckName(w http.ResponseWriter, r *http.Request) {
+	var req CheckRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "invalid JSON: "+err.Error())
 		return
 	}
 
+	response, err := s.CheckNameData(r.Context(), req)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			writeErrorJSON(w, apiErr.Status, apiErr.Code, apiErr.Message)
+			return
+		}
+		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, response)
+}
+
+// CompareCandidatesData compares multiple name candidates and returns the structured response.
+func (s *Server) CompareCandidatesData(ctx context.Context, req CompareRequest) (CompareResponse, error) {
 	// Validate names
 	if len(req.Names) < 2 {
-		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "at least 2 names required for comparison")
-		return
+		return CompareResponse{}, &APIError{Status: http.StatusBadRequest, Code: "bad_request", Message: "at least 2 names required for comparison"}
 	}
 	if len(req.Names) > 10 {
-		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "maximum 10 names for comparison")
-		return
+		return CompareResponse{}, &APIError{Status: http.StatusBadRequest, Code: "bad_request", Message: "maximum 10 names for comparison"}
 	}
 	if req.Expert != nil && *req.Expert && s.IsInferenceDisabled() {
-		writeErrorJSON(w, http.StatusServiceUnavailable, "inference_disabled", "AI inference is currently disabled by server circuit breaker")
-		return
+		return CompareResponse{}, &APIError{Status: http.StatusServiceUnavailable, Code: "inference_disabled", Message: "AI inference is currently disabled by server circuit breaker"}
 	}
 
 	// Build profile
 	profile, err := s.buildCompareProfile(req.Profile, req.Tlds, req.Registries, req.Handles)
 	if err != nil {
-		writeErrorJSON(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
+		return CompareResponse{}, &APIError{Status: http.StatusBadRequest, Code: "bad_request", Message: err.Error()}
+	}
+
+	if s.orchestrator == nil {
+		return CompareResponse{}, &APIError{Status: http.StatusInternalServerError, Code: "internal_error", Message: "orchestrator not initialized"}
 	}
 
 	candidates := make([]CompareCandidate, 0, len(req.Names))
@@ -175,7 +206,7 @@ func (s *Server) CompareCandidates(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		results, err := s.orchestrator.Check(r.Context(), name, profile)
+		results, err := s.orchestrator.Check(ctx, name, profile)
 		if err != nil {
 			// Include error in results
 			candidates = append(candidates, CompareCandidate{
@@ -198,14 +229,36 @@ func (s *Server) CompareCandidates(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, CompareResponse{
+	return CompareResponse{
 		Candidates: candidates,
-	})
+	}, nil
 }
 
-// ListProfiles returns all available check profiles.
-// (GET /v1/profiles)
-func (s *Server) ListProfiles(w http.ResponseWriter, r *http.Request) {
+// CompareCandidates compares multiple name candidates.
+// (POST /v1/compare)
+func (s *Server) CompareCandidates(w http.ResponseWriter, r *http.Request) {
+	var req CompareRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, "bad_request", "invalid JSON: "+err.Error())
+		return
+	}
+
+	response, err := s.CompareCandidatesData(r.Context(), req)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			writeErrorJSON(w, apiErr.Status, apiErr.Code, apiErr.Message)
+			return
+		}
+		writeErrorJSON(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, response)
+}
+
+// ListProfilesData returns all built-in check profiles.
+func (s *Server) ListProfilesData() ProfileListResponse {
 	profiles := make([]Profile, 0, len(core.BuiltInProfiles))
 
 	for _, p := range core.BuiltInProfiles {
@@ -220,9 +273,15 @@ func (s *Server) ListProfiles(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, ProfileListResponse{
+	return ProfileListResponse{
 		Profiles: profiles,
-	})
+	}
+}
+
+// ListProfiles returns all available check profiles.
+// (GET /v1/profiles)
+func (s *Server) ListProfiles(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.ListProfilesData())
 }
 
 // buildProfile constructs a core.Profile from API request parameters.
