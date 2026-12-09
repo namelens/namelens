@@ -81,6 +81,7 @@ var serveCmd = &cobra.Command{
 
 The server exposes:
   • Control Plane API at /v1/* for name availability checking
+  • Read-only MCP Streamable HTTP endpoint at /mcp (shares /v1/* auth)
   • Health endpoints at /health, /health/live, /health/ready
   • Metrics at /metrics (Prometheus format)
 

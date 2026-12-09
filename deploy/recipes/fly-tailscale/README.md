@@ -76,4 +76,11 @@ curl -fsS -X POST \
   -H "Content-Type: application/json" \
   -d '{"name":"example-probe","profile":"minimal"}' \
   "https://<YOUR_TAILSCALE_HOSTNAME>.<YOUR_TAILNET>.ts.net/v1/check"
+
+# Authenticated read-only MCP Streamable HTTP tools/list
+curl -fsS -X POST \
+  -H "Authorization: Bearer ${NAMELENS_CONTROL_PLANE_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  "https://<YOUR_TAILSCALE_HOSTNAME>.<YOUR_TAILNET>.ts.net/mcp"
 ```

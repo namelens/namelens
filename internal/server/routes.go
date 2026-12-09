@@ -9,6 +9,7 @@ import (
 
 	"github.com/namelens/namelens/internal/api"
 	"github.com/namelens/namelens/internal/appid"
+	"github.com/namelens/namelens/internal/mcp"
 	"go.uber.org/zap"
 
 	"github.com/namelens/namelens/internal/observability"
@@ -52,6 +53,10 @@ func (s *Server) registerAPIRoutes(authConfig api.AuthConfig) {
 		r.Post("/v1/compare", s.apiServer.CompareCandidates)
 		r.Get("/v1/profiles", s.apiServer.ListProfiles)
 		r.Get("/v1/status", s.apiServer.GetStatus)
+
+		// Mount read-only MCP Streamable HTTP endpoint behind the exact same auth middleware
+		mcpHandler := mcp.NewHandler(s.apiServer)
+		r.Handle("/mcp", mcpHandler)
 	})
 
 	logger := observability.ServerLogger
