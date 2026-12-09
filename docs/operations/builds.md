@@ -29,15 +29,10 @@ go test -tags sysprims_shared ./...
 CGO_ENABLED=1 go build -tags sysprims_shared -o bin/namelens ./cmd/namelens
 ```
 
-If you run `go test` without `-tags sysprims_shared`, you may see a linker
-failure like:
-
-```
-duplicate symbol '_rust_eh_personality'
-```
-
-This happens when both `go-libsql` and `sysprims` are linked as Rust static
-archives in the same test binary.
+If you run `go test` or `go build` without `-tags sysprims_shared`, the build
+links the static `sysprims` Rust archive, which can fail on newer Go toolchains
+(Go 1.26.11+) due to strict cgo LTO section checks. Always pass
+`-tags sysprims_shared` (or use the Makefile targets).
 
 ### IDE/Test Runner Note
 

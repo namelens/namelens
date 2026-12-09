@@ -184,16 +184,15 @@ All configuration can be overridden via environment variables with the
 
 ### Database Configuration
 
-| Variable                 | Default                               | Description         |
-| ------------------------ | ------------------------------------- | ------------------- |
-| `NAMELENS_DB_DRIVER`     | `libsql`                              | Database driver     |
-| `NAMELENS_DB_PATH`       | `$XDG_DATA_HOME/namelens/namelens.db` | Local database path |
-| `NAMELENS_DB_URL`        |                                       | Turso cloud URL     |
-| `NAMELENS_DB_AUTH_TOKEN` |                                       | Turso auth token    |
+| Variable             | Default                               | Description                                            |
+| -------------------- | ------------------------------------- | ------------------------------------------------------ |
+| `NAMELENS_DB_DRIVER` | `sqlite`                              | Database driver (`sqlite`; `libsql` accepted as alias) |
+| `NAMELENS_DB_PATH`   | `$XDG_DATA_HOME/namelens/namelens.db` | Local SQLite database path                             |
 
 By default, NameLens stores data in `$XDG_DATA_HOME/namelens/namelens.db`
-(usually `~/.local/share/namelens/namelens.db`). Set `NAMELENS_DB_URL` to use a
-remote libsql/Turso database instead of a local file.
+(usually `~/.local/share/namelens/namelens.db`) using the embedded pure-Go
+SQLite driver (`modernc.org/sqlite`). Remote `libsql://` URLs
+(`NAMELENS_DB_URL`) are not supported by the local SQLite driver.
 
 ### Domain Fallback Configuration
 
