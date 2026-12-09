@@ -56,98 +56,101 @@ Standard checklist for NameLens releases to ensure consistency and quality.
 
 ### Tagging
 
-- [ ] Create annotated git tag: `git tag -a vX.Y.Z -m "Release vX.Y.Z"`
+- [ ] Create GPG-signed annotated git tag using the estate infosec signing
+      subkey:
+  ```bash
+  GNUPGHOME="$NAMELENS_NAMELENS_GPG_HOMEDIR" git tag -s -u "$NAMELENS_NAMELENS_PGP_KEY_ID" vX.Y.Z -m "Release vX.Y.Z"
+  ```
 - [ ] Push commits: `git push origin main`
-- [ ] Push tag: `git push origin vX.Y.Z`
+- [ ] Push tag: `GOFLAGS="-tags=sysprims_shared" git push origin vX.Y.Z`
 
-### CI Build (Automatic)
+### CI Build (Read-Only, Automatic)
 
-When you push a tag, CI automatically:
+When you push a signed annotated tag `vX.Y.Z`, `.github/workflows/release.yml`
+runs strictly with `permissions: contents: read`:
 
-1. Validates VERSION matches tag
-2. Builds CGO-enabled binaries on native runners:
-   - `ubuntu-latest-x64-s` for linux-amd64
-   - `ubuntu-latest-arm64-s` for linux-arm64
-   - `macos-latest` for darwin-arm64
-3. Creates a **draft** GitHub Release with binaries
+1. Verifies the signed annotated tag against committed public pins and anchors
+   (`docs/security/`, `keys/`, `config/release/`).
+2. Builds CGO-enabled binaries on native runners bound to the verified commit
+   and tag object:
+   - `ubuntu-latest-x64-s` for `linux-amd64`
+   - `ubuntu-latest-arm64-s` for `linux-arm64`
+   - `macos-latest` for `darwin-arm64`
+3. Uploads the 3 binaries as GitHub Actions workflow artifacts (30-day
+   retention). CI **never** creates or publishes a GitHub Release.
 
-Note: The release remains in draft until `make release-upload` publishes it.
+### Release Artifacts, Signing & Staged Publication (Maintainer-Only)
 
-### Release Artifacts & Signing (Manual)
-
-Follow the Fulmen "manifest-only" provenance pattern:
-
-- Download CI-built artifacts
-- Generate SHA256 + SHA512 manifests
-- Sign manifests with minisign (primary) and optionally PGP
-- Upload provenance assets (never re-upload binaries)
+Follow the staged pre-publish verification workflow (see
+`docs/security/decisions/PDR-0008-PDR-0010-release-conformance.md`):
 
 #### Environment Variables
 
-All env vars use the `NAMELENS_NAMELENS_` prefix (org_repo pattern to avoid
-conflicts with other namelens org repos):
+All env vars use the `NAMELENS_NAMELENS_` prefix (explicit inputs — no fallback
+to `VERSION`, and generic `RELEASE_TAG` is rejected):
 
 ```bash
-# Required for all signing operations
-export NAMELENS_NAMELENS_RELEASE_TAG=v<version>                    # e.g., v0.1.0 (include 'v' prefix)
+# Required explicit tag (include 'v' prefix)
+export NAMELENS_NAMELENS_RELEASE_TAG=v<version>
 
-# Minisign (required)
-export NAMELENS_NAMELENS_MINISIGN_KEY=/path/to/namelens.key       # secret key for signing
-export NAMELENS_NAMELENS_MINISIGN_PUB=/path/to/namelens.pub       # public key for export
+# Designated anchor checker (absolute path, regular executable >= 0.1.9)
+export NAMELENS_NAMELENS_DECERNOR_BIN="$HOME/.local/bin/decernor"
 
-# PGP (optional)
-export NAMELENS_NAMELENS_PGP_KEY_ID="security@3leaps.net"          # may be email, fingerprint, or subkey
-export NAMELENS_NAMELENS_GPG_HOMEDIR=/path/to/gnupg-3leaps         # required if PGP_KEY_ID is set
+# Minisign + PGP signing (both required)
+export NAMELENS_NAMELENS_MINISIGN_KEY=/path/to/namelens-release-signing.key
+export NAMELENS_NAMELENS_PGP_KEY_ID="DAB70DD758911B26BB45A08C3B75AC591449DEBE!"
+export NAMELENS_NAMELENS_GPG_HOMEDIR=/path/to/gnupg
+
+# External ceremony evidence paths
+export NAMELENS_NAMELENS_RELEASE_ANCHOR_FILE=/path/to/evidence/v<version>.anchor
+export NAMELENS_NAMELENS_PREPUBLISH_RECORD=/path/to/evidence/v<version>.prepublish.json
 ```
 
-#### Signing Workflow
+#### Staged Ceremony Sequence
 
-- [ ] Verify VERSION matches release tag:
-
-  ```bash
-  make release-guard-tag-version NAMELENS_NAMELENS_RELEASE_TAG=v<version>
-  ```
-
-- [ ] Download CI-built artifacts:
-
-  ```bash
-  make release-clean
-  make release-download
-  ```
-
-- [ ] Generate checksum manifests:
-
-  ```bash
-  make release-checksums
-  make release-verify-checksums
-  ```
-
-- [ ] Sign manifests (minisign required; PGP optional):
-
-  ```bash
-  make release-sign
-  ```
-
-- [ ] Export public keys into `dist/release/`: `make release-export-keys`
-- [ ] Verify exported keys are public-only: `make release-verify-keys`
-- [ ] Copy release notes into `dist/release/`: `make release-notes`
-- [ ] Upload provenance assets and publish release: `make release-upload`
-  - This uploads manifests + signatures + public keys + notes
-  - Automatically publishes the release (removes draft status)
-  - If you are doing a fully manual release build (no CI artifacts), use:
-    `make release-upload-all`
+1. Verify tag guard and record ceremony anchor:
+   ```bash
+   make release-guard-tag-version
+   make release-record-anchor
+   ```
+2. Locate verified CI workflow run and download the 3 native binaries:
+   ```bash
+   eval "$(make -s release-find-run)"
+   make release-clean release-download
+   ```
+3. Generate and verify checksums for declared package assets, sign manifests,
+   stage committed public keys/anchors from the tagged commit, and verify:
+   ```bash
+   make release-checksums release-verify-checksums
+   make release-sign
+   make release-export-keys release-verify-keys release-verify-signatures
+   make release-notes
+   ```
+4. Create the draft release and upload declared provenance (stays draft):
+   ```bash
+   make release-create-draft
+   make release-upload-provenance
+   ```
+5. Byte-verify the remote draft against `dist/release/`, write the pre-publish
+   verification record, and promote to published:
+   ```bash
+   make release-publish
+   ```
+6. Clean-room post-publish verification:
+   ```bash
+   make release-stage-published
+   ```
 
 ## Supported Platforms
 
-NameLens uses `go-libsql` which requires CGO and only supports:
+NameLens builds with `-tags sysprims_shared` (CGO) for the declared release
+targets in `config/release/release-assets.json`:
 
-| OS    | Architecture | Binary Name                 | Notes                   |
-| ----- | ------------ | --------------------------- | ----------------------- |
-| Linux | amd64        | `namelens-linux-amd64`      | Requires glibc          |
-| Linux | arm64        | `namelens-linux-arm64`      | Requires glibc          |
-| macOS | amd64        | `namelens-darwin-amd64`     | Intel Macs              |
-| macOS | arm64        | `namelens-darwin-arm64`     | Apple Silicon           |
-| macOS | universal    | `namelens-darwin-universal` | Fat binary (Intel + AS) |
+| OS    | Architecture | Binary Name             | Notes          |
+| ----- | ------------ | ----------------------- | -------------- |
+| Linux | amd64        | `namelens-linux-amd64`  | Requires glibc |
+| Linux | arm64        | `namelens-linux-arm64`  | Requires glibc |
+| macOS | arm64        | `namelens-darwin-arm64` | Apple Silicon  |
 
 **Not supported**: Windows, musl/Alpine Linux.
 
@@ -158,10 +161,10 @@ base images.
 
 ### Verification
 
-- [ ] GitHub Release page shows all expected artifacts
-- [ ] Download and verify at least one binary works
-- [ ] Verify checksums: `sha256sum -c SHA256SUMS --ignore-missing`
-- [ ] Verify signature: `minisign -Vm SHA256SUMS -p namelens-minisign.pub`
+- [ ] Clean-room post-publish verification passed:
+      `make release-stage-published`
+- [ ] GitHub Release page shows all 14 declared assets and published state
+- [ ] Download and verify at least one binary runs (`namelens version`)
 
 ### Communication
 
@@ -179,56 +182,37 @@ base images.
 
 If builds fail with CGO errors:
 
-1. Ensure `CGO_ENABLED=1` is set
+1. Ensure `CGO_ENABLED=1` and `-tags sysprims_shared` are set
 2. Verify C compiler is available (gcc/clang)
-3. Check go-libsql version compatibility
 
 ### Version Mismatch
 
-If release fails with version mismatch:
+If pre-tag checks fail with version mismatch:
 
-1. Update VERSION file: `echo "X.Y.Z" > VERSION`
-2. Commit and push
-3. Delete the tag: `git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`
-4. Re-tag and push
+1. Update `VERSION` file: `echo "X.Y.Z" > VERSION`
+2. Commit and merge before tagging (never move or delete a published version
+   tag)
 
 ### Missing Platform Artifacts
 
-If a platform build fails:
+If a platform build fails in CI:
 
 1. Check the specific job logs in GitHub Actions
-2. The workflow uses `fail-fast: false` so other platforms continue
-3. Fix the issue and re-run the failed job, or delete tag and re-release
+2. Fix the issue on `main` and cut the next patch version (never reuse a
+   published tag)
 
-## Signing Key Setup
+## Quick Reference
 
-### Minisign (Required)
+All env vars for release signing and staged publication:
 
-```bash
-# Generate key pair (one-time)
-minisign -G -p namelens.pub -s namelens.key
-
-# Store securely and set env vars in your shell profile
-export NAMELENS_NAMELENS_MINISIGN_KEY=/secure/path/namelens.key
-export NAMELENS_NAMELENS_MINISIGN_PUB=/secure/path/namelens.pub
-```
-
-### PGP (Optional)
-
-```bash
-# Use isolated GPG homedir for signing keys
-export NAMELENS_NAMELENS_GPG_HOMEDIR=/secure/path/gnupg-3leaps
-export NAMELENS_NAMELENS_PGP_KEY_ID="security@3leaps.net"
-```
-
-### Quick Reference
-
-All env vars for release signing:
-
-| Variable                         | Required | Description                                               |
-| -------------------------------- | -------- | --------------------------------------------------------- |
-| `NAMELENS_NAMELENS_RELEASE_TAG`  | Yes      | Release tag (e.g., `v0.1.0`)                              |
-| `NAMELENS_NAMELENS_MINISIGN_KEY` | Yes      | Path to minisign secret key                               |
-| `NAMELENS_NAMELENS_MINISIGN_PUB` | No       | Path to minisign public key (derived from key if not set) |
-| `NAMELENS_NAMELENS_PGP_KEY_ID`   | No       | GPG key ID for PGP signing                                |
-| `NAMELENS_NAMELENS_GPG_HOMEDIR`  | If PGP   | GPG homedir containing signing key                        |
+| Variable                                | Required | Description                                                           |
+| --------------------------------------- | -------- | --------------------------------------------------------------------- |
+| `NAMELENS_NAMELENS_RELEASE_TAG`         | Yes      | Explicit canonical release tag (e.g., `v0.2.7`; no VERSION fallback)  |
+| `NAMELENS_NAMELENS_DECERNOR_BIN`        | Yes      | Absolute path to `decernor` executable (`>= 0.1.9`, non-symlink)      |
+| `NAMELENS_NAMELENS_MINISIGN_KEY`        | Yes      | Path to minisign secret key                                           |
+| `NAMELENS_NAMELENS_PGP_KEY_ID`          | Yes      | Exact GPG signing subkey fingerprint with trailing `!`                |
+| `NAMELENS_NAMELENS_GPG_HOMEDIR`         | Yes      | Isolated GPG homedir containing signing subkey                        |
+| `NAMELENS_NAMELENS_RELEASE_ANCHOR_FILE` | Yes      | External ceremony anchor output path                                  |
+| `NAMELENS_NAMELENS_PREPUBLISH_RECORD`   | Yes      | External pre-publish verification record output path                  |
+| `NAMELENS_NAMELENS_RELEASE_RUN_ID`      | Download | Verified `release.yml` workflow run ID (from `release-find-run`)      |
+| `NAMELENS_NAMELENS_RELEASE_RUN_ATTEMPT` | Download | Verified `release.yml` workflow run attempt (from `release-find-run`) |

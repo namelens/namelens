@@ -7,7 +7,8 @@
 .PHONY: release-clean release-download release-checksums release-verify-checksums
 .PHONY: release-sign release-export-keys release-verify-keys release-verify-signatures release-notes
 .PHONY: release-upload release-upload-provenance release-upload-all release-build
-.PHONY: release-guard-tag-version release-anchors-check release-assets-check release-workflow-pin-check release-provenance-check release-tooling-test
+.PHONY: release-guard-tag-version release-anchors-check release-assets-check release-workflow-pin-check release-workflow-readonly-check release-provenance-check release-tooling-test
+.PHONY: release-find-run release-create-draft release-publish release-record-anchor release-stage-published
 .PHONY: api-lint api-generate check-api
 .PHONY: sync-embedded-config verify-embedded-config
 
@@ -340,99 +341,76 @@ release-assets-check: ## Validate config/release/release-assets.json declaration
 release-workflow-pin-check: ## Verify all GitHub Actions references are pinned to 40-char commit SHAs
 	@python3 ./scripts/check-workflow-action-pins.py .github/workflows
 
-release-provenance-check: release-workflow-pin-check release-anchors-check release-assets-check ## Check workflow pins, committed anchors, and asset declaration
+release-workflow-readonly-check: ## Verify release.yml enforces PDR-0010 read-only CI posture
+	@python3 ./scripts/check-release-workflow-readonly.py .github/workflows/release.yml
 
-release-tooling-test: ## Run PDR-0008 release tooling positive and negative control tests
+release-provenance-check: release-workflow-pin-check release-workflow-readonly-check release-anchors-check release-assets-check ## Check workflow pins, read-only release workflow, committed anchors, and asset declaration
+
+release-tooling-test: ## Run PDR-0008 and PDR-0010 release tooling positive and negative control tests
 	@./scripts/release-pdr0008.test.sh
+	@./scripts/release-pdr0010.test.sh
 
-release-clean: ## Clean dist/release staging
-	@echo "🧹 Cleaning $(DIST_RELEASE)..."
-	@rm -rf "$(DIST_RELEASE)"
+release-clean: ## Clean dist/release and dist/published staging
+	@echo "🧹 Cleaning $(DIST_RELEASE) and dist/published..."
+	@rm -rf "$(DIST_RELEASE)" dist/published
 	@mkdir -p "$(DIST_RELEASE)"
 	@echo "✅ Cleaned"
 
-release-download: ## Download GitHub release assets (NAMELENS_NAMELENS_RELEASE_TAG=vX.Y.Z)
+release-record-anchor: release-guard-tag-version ## Verify published signed tag and record external ceremony anchor
+	@./scripts/release-record-anchor.sh
+
+release-find-run: ## Print NAMELENS_NAMELENS_RELEASE_RUN_ID and ATTEMPT for the verified tagged workflow run
+	@NAMELENS_NAMELENS_RELEASE_TAG="$(NAMELENS_NAMELENS_RELEASE_TAG)" ./scripts/release-guard-tag-version.sh >&2
+	@./scripts/release-find-run.sh
+
+release-download: release-guard-tag-version ## Download CI-built package artifacts from verified Release workflow run
 	@./scripts/release-download.sh "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"
 
-release-checksums: ## Generate SHA256SUMS and SHA512SUMS in dist/release
+release-checksums: ## Generate SHA256SUMS and SHA512SUMS in dist/release (declared package assets only)
 	@echo "→ Generating checksum manifests in $(DIST_RELEASE)..."
 	@./scripts/generate-checksums.sh "$(DIST_RELEASE)" "$(BINARY_NAME)"
 
 release-verify-checksums: ## Verify SHA256SUMS and SHA512SUMS against artifacts
 	@./scripts/verify-checksums.sh "$(DIST_RELEASE)"
 
-release-sign: ## Sign checksum manifests (minisign required; PGP optional)
+release-sign: release-guard-tag-version ## Sign checksum manifests with minisign and PGP (both required)
 	@SIGNING_ENV_PREFIX="$(SIGNING_ENV_PREFIX)" SIGNING_APP_NAME="$(BINARY_NAME)" \
 		./scripts/sign-release-manifests.sh "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"
 
-release-export-keys: ## Export public signing keys into dist/release
-	@SIGNING_ENV_PREFIX="$(SIGNING_ENV_PREFIX)" SIGNING_APP_NAME="$(BINARY_NAME)" \
-		./scripts/export-release-keys.sh "$(DIST_RELEASE)"
+release-export-keys: release-guard-tag-version ## Stage public signing keys and anchors from the verified tagged commit
+	@./scripts/release-stage-tagged-pubkeys.sh "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"
 
-release-verify-keys: ## Verify exported public keys are public-only
-	@if [ -f "$(DIST_RELEASE)/$(BINARY_NAME)-minisign.pub" ]; then \
-		./scripts/verify-minisign-public-key.sh "$(DIST_RELEASE)/$(BINARY_NAME)-minisign.pub"; \
-	else \
-		echo "ℹ️  No minisign public key found (skipping)"; \
-	fi
-	@if [ -f "$(DIST_RELEASE)/$(BINARY_NAME)-pgp.asc" ]; then \
-		./scripts/verify-public-key.sh "$(DIST_RELEASE)/$(BINARY_NAME)-pgp.asc"; \
-	else \
-		echo "ℹ️  No PGP public key found (skipping)"; \
-	fi
+release-verify-keys: ## Verify staged public keys are present and public-only
+	@./scripts/verify-minisign-public-key.sh "$(DIST_RELEASE)/$(BINARY_NAME)-minisign.pub"
+	@./scripts/verify-public-key.sh "$(DIST_RELEASE)/$(BINARY_NAME)-release-signing-key.asc"
 
-release-verify-signatures: ## Verify signatures on checksum manifests
-	@echo "🔍 Verifying signatures for $(NAMELENS_NAMELENS_RELEASE_TAG)..."
-	@if [ -z "$(NAMELENS_NAMELENS_RELEASE_TAG)" ]; then \
-		echo "❌ NAMELENS_NAMELENS_RELEASE_TAG not set. Use: make release-verify-signatures NAMELENS_NAMELENS_RELEASE_TAG=vX.Y.Z"; \
-		exit 1; \
-	fi
-	@if [ ! -d "$(DIST_RELEASE)" ]; then \
-		echo "❌ $(DIST_RELEASE) directory not found."; \
-		exit 1; \
-	fi
-	@cd "$(DIST_RELEASE)" && \
-		GPG_HOMEDIR_EFF="$${$(SIGNING_ENV_PREFIX)_GPG_HOMEDIR}"; \
-		if [ -z "$$GPG_HOMEDIR_EFF" ]; then GPG_HOMEDIR_EFF="$$GPG_HOMEDIR"; fi; \
-		echo "🔐 Verifying GPG signatures..."; \
-		for asc in SHA256SUMS.asc SHA512SUMS.asc; do \
-			if [ -f "$$asc" ]; then \
-				if [ -n "$$GPG_HOMEDIR_EFF" ]; then \
-					gpg --homedir "$$GPG_HOMEDIR_EFF" --verify "$$asc" "$${asc%.asc}" && \
-					echo "  ✅ $$asc - Good signature"; \
-				else \
-					echo "  ⚠️  $$asc - GPG_HOMEDIR not set; skipping verification"; \
-				fi; \
-			else \
-				echo "  ⚠️  $$asc - Signature file not found"; \
-			fi; \
-		done; \
-		echo "🔏 Verifying minisign signatures..."; \
-		for sig in SHA256SUMS.minisig SHA512SUMS.minisig; do \
-			if [ -f "$$sig" ] && [ -f "$(BINARY_NAME)-minisign.pub" ]; then \
-				minisign -Vm "$${sig%.minisig}" -p $(BINARY_NAME)-minisign.pub && \
-				echo "  ✅ $$sig - Good signature"; \
-			else \
-				echo "  ⚠️  $$sig - Signature or public key file not found"; \
-			fi; \
-		done
-	@echo "✅ Signature verification completed for $(NAMELENS_NAMELENS_RELEASE_TAG)"
+release-verify-signatures: release-guard-tag-version ## Fail-closed verification of all four manifest signatures and staged anchors
+	@./scripts/release-verify-signatures.sh --tag "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"
 
-release-notes: ## Copy docs/releases/vX.Y.Z.md into dist/release
+release-notes: release-guard-tag-version ## Copy docs/releases/vX.Y.Z.md into dist/release
 	@notes_src="docs/releases/$(NAMELENS_NAMELENS_RELEASE_TAG).md"; \
 	notes_dst="$(DIST_RELEASE)/release-notes-$(NAMELENS_NAMELENS_RELEASE_TAG).md"; \
 	if [ ! -f "$$notes_src" ]; then \
-		echo "ℹ️  No release notes found at $$notes_src (skipping)"; \
-	else \
-		cp "$$notes_src" "$$notes_dst"; \
-		echo "✅ Copied $$notes_src → $$notes_dst"; \
-	fi
+		echo "❌ Required release notes missing at $$notes_src" >&2; \
+		exit 1; \
+	fi; \
+	cp "$$notes_src" "$$notes_dst"; \
+	echo "✅ Copied $$notes_src → $$notes_dst"
 
-release-upload: release-upload-provenance ## Upload provenance assets to GitHub (NAMELENS_NAMELENS_RELEASE_TAG=vX.Y.Z)
+release-create-draft: release-guard-tag-version release-verify-checksums ## Create DRAFT GitHub release from verified local package binaries
+	@./scripts/release-create-draft.sh "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"
+
+release-upload: release-upload-provenance ## Upload declared provenance assets to DRAFT GitHub release (does not publish)
 	@:
 
-release-upload-provenance: release-verify-checksums release-verify-keys ## Upload manifests, signatures, keys, notes
+release-upload-provenance: release-guard-tag-version release-verify-checksums release-verify-keys release-verify-signatures ## Upload manifests, signatures, public keys, anchors, and notes to DRAFT release
 	@./scripts/release-upload-provenance.sh "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"
+
+release-publish: release-guard-tag-version ## Byte-verify remote DRAFT against local signed set, write prepublish record, and publish
+	@./scripts/release-publish.sh "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"
+
+release-stage-published: ## Clean-room download and verify the published immutable GitHub release
+	@./scripts/release-stage-published.sh "$(NAMELENS_NAMELENS_RELEASE_TAG)" dist/published
 
 release-upload-all: release-verify-checksums release-verify-keys ## Upload binaries + provenance (manual-only)
 	@./scripts/release-upload.sh "$(NAMELENS_NAMELENS_RELEASE_TAG)" "$(DIST_RELEASE)"

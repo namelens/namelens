@@ -92,15 +92,14 @@ fi
 
 echo ""
 
-if [ "${has_minisign}" = false ] && [ "${has_pgp}" = false ]; then
-    echo "error: no signing method available" >&2
-    echo "  set MINISIGN_KEY (or ${SIGNING_ENV_PREFIX}_MINISIGN_KEY) for minisign signing" >&2
-    echo "  optionally set PGP_KEY_ID (or ${SIGNING_ENV_PREFIX}_PGP_KEY_ID) for PGP signing" >&2
+if [ "${has_minisign}" != true ] || [ "${has_pgp}" != true ]; then
+    echo "error: both minisign and PGP signing are required (PDR-0008 + PDR-0010)" >&2
+    echo "  set ${SIGNING_ENV_PREFIX}_MINISIGN_KEY, ${SIGNING_ENV_PREFIX}_PGP_KEY_ID, and ${SIGNING_ENV_PREFIX}_GPG_HOMEDIR" >&2
     exit 1
 fi
 
-if [ ! -f "${DIR}/SHA256SUMS" ]; then
-    echo "error: ${DIR}/SHA256SUMS not found (run 'make release-checksums' first)" >&2
+if [ ! -f "${DIR}/SHA256SUMS" ] || [ ! -f "${DIR}/SHA512SUMS" ]; then
+    echo "error: both ${DIR}/SHA256SUMS and ${DIR}/SHA512SUMS are required (run 'make release-checksums' first)" >&2
     exit 1
 fi
 
@@ -142,11 +141,12 @@ if [ "${has_pgp}" = true ]; then
     sign_pgp "SHA512SUMS"
 fi
 
+for sig in SHA256SUMS.minisig SHA512SUMS.minisig SHA256SUMS.asc SHA512SUMS.asc; do
+    if [ ! -s "${DIR}/${sig}" ]; then
+        echo "error: expected signature file missing or empty: ${DIR}/${sig}" >&2
+        exit 1
+    fi
+done
+
 echo ""
-echo "✅ Signing complete for ${TAG}"
-if [ "${has_minisign}" = true ]; then
-    echo "   minisign: SHA256SUMS.minisig$([ -f "${DIR}/SHA512SUMS" ] && echo ", SHA512SUMS.minisig")"
-fi
-if [ "${has_pgp}" = true ]; then
-    echo "   PGP: SHA256SUMS.asc$([ -f "${DIR}/SHA512SUMS" ] && echo ", SHA512SUMS.asc")"
-fi
+echo "✅ Signing complete for ${TAG} (all 4 manifest signatures written)"
