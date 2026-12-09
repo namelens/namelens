@@ -13,13 +13,18 @@ fail() {
     exit 1
 }
 
-expect_fail() {
+expect_fail_msg() {
     local desc="$1"
-    shift
-    if "$@" > /dev/null 2>&1; then
+    local expected_substr="$2"
+    shift 2
+    local out
+    if out="$("$@" 2>&1)"; then
         fail "expected failure: $desc"
     fi
-    echo "  [ok] rejected: $desc"
+    if ! grep -Fq -- "$expected_substr" <<< "$out"; then
+        fail "unexpected diagnostic for '$desc' (wanted '$expected_substr', got: $out)"
+    fi
+    echo "  [ok] rejected ($expected_substr): $desc"
 }
 
 echo "=== 1. check-release-workflow-readonly.py ==="
@@ -27,153 +32,8 @@ python3 scripts/check-release-workflow-readonly.py .github/workflows/release.yml
     fail "repo release.yml failed read-only check"
 echo "  [ok] repo release.yml satisfies PDR-0010 read-only posture"
 
-cat > "$work/write-job.yml" << 'YAML'
-name: Release
-permissions:
-  contents: read
-jobs:
-  verify-signature:
-    permissions:
-      contents: read
-    steps:
-      - run: |
-          ./scripts/ci-install-decernor.sh
-          ./scripts/release-restore-tag-ref.sh
-          ./scripts/release-guard-tag-version.sh
-          ./scripts/verify-pinned-tag.sh
-          ./scripts/release-verify-committed-anchors.sh
-  publish:
-    needs: verify-signature
-    permissions:
-      contents: write
-    steps:
-      - run: echo ok
-YAML
-expect_fail "job with contents: write" python3 scripts/check-release-workflow-readonly.py "$work/write-job.yml"
-
-cat > "$work/continue-err.yml" << 'YAML'
-name: Release
-permissions:
-  contents: read
-jobs:
-  verify-signature:
-    permissions:
-      contents: read
-    steps:
-      - continue-on-error: true
-        run: |
-          ./scripts/ci-install-decernor.sh
-          ./scripts/release-restore-tag-ref.sh
-          ./scripts/release-guard-tag-version.sh
-          ./scripts/verify-pinned-tag.sh
-          ./scripts/release-verify-committed-anchors.sh
-  build:
-    needs: verify-signature
-    permissions:
-      contents: read
-    steps:
-      - run: echo ok
-YAML
-expect_fail "verify-signature step with continue-on-error: true" python3 scripts/check-release-workflow-readonly.py "$work/continue-err.yml"
-
-cat > "$work/always-build.yml" << 'YAML'
-name: Release
-permissions:
-  contents: read
-jobs:
-  verify-signature:
-    permissions:
-      contents: read
-    steps:
-      - run: |
-          ./scripts/ci-install-decernor.sh
-          ./scripts/release-restore-tag-ref.sh
-          ./scripts/release-guard-tag-version.sh
-          ./scripts/verify-pinned-tag.sh
-          ./scripts/release-verify-committed-anchors.sh
-  build:
-    needs: verify-signature
-    if: always()
-    permissions:
-      contents: read
-    steps:
-      - run: echo ok
-YAML
-expect_fail "build job with if: always()" python3 scripts/check-release-workflow-readonly.py "$work/always-build.yml"
-
-cat > "$work/missing-verify-step.yml" << 'YAML'
-name: Release
-permissions:
-  contents: read
-jobs:
-  verify-signature:
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: read
-    steps:
-      - run: echo skipped
-  build:
-    needs: verify-signature
-    permissions:
-      contents: read
-    steps:
-      - run: echo ok
-YAML
-expect_fail "verify-signature missing required verification steps" python3 scripts/check-release-workflow-readonly.py "$work/missing-verify-step.yml"
-
-cat > "$work/expr-continue-err.yml" << 'YAML'
-name: Release
-permissions:
-  contents: read
-jobs:
-  verify-signature:
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: read
-    steps:
-      - continue-on-error: ${{ true }}
-        run: |
-          ./scripts/ci-install-decernor.sh
-          ./scripts/release-restore-tag-ref.sh
-          ./scripts/release-guard-tag-version.sh
-          ./scripts/verify-pinned-tag.sh
-          ./scripts/release-verify-committed-anchors.sh
-  build:
-    needs: verify-signature
-    permissions:
-      contents: read
-    steps:
-      - run: echo ok
-YAML
-expect_fail "expression continue-on-error: \${{ true }}" python3 scripts/check-release-workflow-readonly.py "$work/expr-continue-err.yml"
-
-cat > "$work/skipped-verify-step.yml" << 'YAML'
-name: Release
-permissions:
-  contents: read
-jobs:
-  verify-signature:
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: read
-    steps:
-      - if: false
-        run: |
-          ./scripts/ci-install-decernor.sh
-          ./scripts/release-restore-tag-ref.sh
-          ./scripts/release-guard-tag-version.sh
-          ./scripts/verify-pinned-tag.sh
-          ./scripts/release-verify-committed-anchors.sh
-  build:
-    needs: verify-signature
-    permissions:
-      contents: read
-    steps:
-      - run: echo ok
-YAML
-expect_fail "conditionally skipped verify-signature step" python3 scripts/check-release-workflow-readonly.py "$work/skipped-verify-step.yml"
-
-cat > "$work/commented-verify.yml" << 'YAML'
+# Construct an isolated valid base workflow and verify it passes BEFORE mutating individual defects.
+cat > "$work/valid-base.yml" << 'YAML'
 name: Release
 permissions:
   contents: read
@@ -184,20 +44,57 @@ jobs:
       contents: read
     steps:
       - run: |
-          # ./scripts/ci-install-decernor.sh
-          # ./scripts/release-restore-tag-ref.sh
-          # ./scripts/release-guard-tag-version.sh
-          # ./scripts/verify-pinned-tag.sh
-          # ./scripts/release-verify-committed-anchors.sh
-          echo noop
+          set -euo pipefail
+          NAMELENS_NAMELENS_DECERNOR_BIN="$(./scripts/ci-install-decernor.sh "$tool_dir")"
+          ./scripts/release-restore-tag-ref.sh
+          NAMELENS_NAMELENS_REQUIRE_TAG=1 ./scripts/release-guard-tag-version.sh
+          ./scripts/verify-pinned-tag.sh
+          ./scripts/release-verify-committed-anchors.sh
   build:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: verify-signature
     permissions:
       contents: read
     steps:
       - run: echo ok
 YAML
-expect_fail "commented-out verification commands" python3 scripts/check-release-workflow-readonly.py "$work/commented-verify.yml"
+python3 scripts/check-release-workflow-readonly.py "$work/valid-base.yml" > /dev/null ||
+    fail "valid base workflow fixture unexpectedly failed"
+
+mutate_base() {
+    local old="$1" new="$2" out="$3"
+    python3 - "$work/valid-base.yml" "$old" "$new" "$out" << 'PY'
+import pathlib, sys
+src, old, new, out = sys.argv[1:5]
+text = pathlib.Path(src).read_text(encoding="utf-8")
+assert old in text, f"pattern not found: {old!r}"
+pathlib.Path(out).write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
+}
+
+mutate_base "contents: read" "contents: write" "$work/write-wf.yml"
+expect_fail_msg "contents: write" "permissions must be exactly" python3 scripts/check-release-workflow-readonly.py "$work/write-wf.yml"
+
+mutate_base "      - run: |" $'      - continue-on-error: ${{ true }}\n        run: |' "$work/expr-continue.yml"
+expect_fail_msg "expression continue-on-error" "continue-on-error must be absent or literal false" python3 scripts/check-release-workflow-readonly.py "$work/expr-continue.yml"
+
+mutate_base "      - run: |" $'      - if: false\n        run: |' "$work/skip-step.yml"
+expect_fail_msg "conditionally skipped verify step" "conditional step skipping is forbidden" python3 scripts/check-release-workflow-readonly.py "$work/skip-step.yml"
+
+mutate_base "./scripts/verify-pinned-tag.sh" "echo ./scripts/verify-pinned-tag.sh" "$work/echo-verify.yml"
+expect_fail_msg "inert echoed verify marker" "missing exact verification command" python3 scripts/check-release-workflow-readonly.py "$work/echo-verify.yml"
+
+mutate_base "./scripts/verify-pinned-tag.sh" $'exit 0\n          ./scripts/verify-pinned-tag.sh' "$work/unreachable-verify.yml"
+expect_fail_msg "unreachable verify after exit 0" "forbidden bypass/exit construct" python3 scripts/check-release-workflow-readonly.py "$work/unreachable-verify.yml"
+
+mutate_base "./scripts/verify-pinned-tag.sh" "./scripts/verify-pinned-tag.sh || true" "$work/ignored-failure.yml"
+expect_fail_msg "ignored verify failure with || true" "forbidden bypass/exit construct" python3 scripts/check-release-workflow-readonly.py "$work/ignored-failure.yml"
+
+mutate_base "./scripts/verify-pinned-tag.sh" "# ./scripts/verify-pinned-tag.sh" "$work/commented-verify.yml"
+expect_fail_msg "commented-out verify command" "missing exact verification command" python3 scripts/check-release-workflow-readonly.py "$work/commented-verify.yml"
+
+mutate_base $'  build:\n    if: startsWith(github.ref, \'refs/tags/v\')' $'  build:\n    if: "!success()"' "$work/negated-success.yml"
+expect_fail_msg "build job with !success() condition" "if condition must be" python3 scripts/check-release-workflow-readonly.py "$work/negated-success.yml"
 
 echo "=== 2. verify-checksums.sh exact declared package coverage ==="
 mkdir -p "$work/partial"
@@ -209,7 +106,7 @@ if command -v sha256sum > /dev/null 2>&1; then
 else
     (cd "$work/partial" && shasum -a 256 -- namelens-linux-amd64 namelens-linux-arm64 > SHA256SUMS && shasum -a 512 -- namelens-linux-amd64 namelens-linux-arm64 > SHA512SUMS)
 fi
-expect_fail "partial manifest missing namelens-darwin-arm64" ./scripts/verify-checksums.sh "$work/partial"
+expect_fail_msg "partial manifest missing namelens-darwin-arm64" "package coverage mismatch" ./scripts/verify-checksums.sh "$work/partial"
 
 ./scripts/generate-checksums.sh "$work/partial" namelens > /dev/null
 ./scripts/verify-checksums.sh "$work/partial" > /dev/null || fail "complete manifest rejected"
@@ -224,7 +121,7 @@ echo "  [ok] release-upload-provenance.sh leaves release as draft"
 echo "=== 4. release-verify-signatures.sh fail-closed negative controls ==="
 mkdir -p "$work/incomplete"
 if [[ -n "${NAMELENS_NAMELENS_DECERNOR_BIN:-}" ]]; then
-    expect_fail "incomplete release directory" ./scripts/release-verify-signatures.sh "$work/incomplete"
+    expect_fail_msg "incomplete release directory" "required verification file missing" ./scripts/release-verify-signatures.sh "$work/incomplete"
 fi
 
 echo "=== 5. bash syntax checks on all PDR-0010 scripts ==="

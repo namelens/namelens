@@ -161,15 +161,19 @@ PY
 
 echo "→ Promoting verified draft release ${draft_id} (${TAG}) to published..."
 pub_json="$(release_gh api -X PATCH "repos/namelens/namelens/releases/${draft_id}" \
+    -f "tag_name=${TAG}" \
     -F draft=false \
     -F prerelease=false \
     -f make_latest=true)"
 
-# 8. Verify published snapshot matches pinned release ID, asset-ID snapshot, and immutability
-[[ "$(jq -r '.draft' <<< "$pub_json")" == "false" && "$(jq -r '.id' <<< "$pub_json")" == "$draft_id" ]] ||
-    die "release ${draft_id} did not promote cleanly"
+# 8. Verify published snapshot matches pinned release ID, tag_name, remote tag object, asset-ID snapshot, and immutability
+[[ "$(jq -r '.draft' <<< "$pub_json")" == "false" && "$(jq -r '.id' <<< "$pub_json")" == "$draft_id" && "$(jq -r '.tag_name' <<< "$pub_json")" == "$TAG" ]] ||
+    die "release ${draft_id} did not promote cleanly with expected tag ${TAG}"
 [[ "$(jq -r '.immutable' <<< "$pub_json")" == "true" ]] ||
     die "published release ${draft_id} does not report immutable=true (enable immutable releases on namelens/namelens)"
+remote_tag_obj_3="$(release_gh api "repos/namelens/namelens/git/ref/tags/${TAG}" --jq 'select(.object.type == "tag") | .object.sha' 2> /dev/null || true)"
+[[ "$remote_tag_obj_3" == "$local_tag_obj" ]] ||
+    die "remote tag object changed after promotion"
 pub_snapshot="$(
     python3 - "$pub_json" << 'PY'
 import json, sys
