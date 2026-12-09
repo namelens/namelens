@@ -7,7 +7,7 @@
 .PHONY: release-clean release-download release-checksums release-verify-checksums
 .PHONY: release-sign release-export-keys release-verify-keys release-verify-signatures release-notes
 .PHONY: release-upload release-upload-provenance release-upload-all release-build
-.PHONY: release-guard-tag-version
+.PHONY: release-guard-tag-version release-anchors-check release-assets-check release-workflow-pin-check release-provenance-check release-tooling-test
 .PHONY: api-lint api-generate check-api
 .PHONY: sync-embedded-config verify-embedded-config
 
@@ -32,8 +32,8 @@ GONEAT_VERSION := v0.6.11
 # Why doubled? The namelens org will have multiple repos (namelens, namelens-web, etc.)
 # and using just NAMELENS_ would conflict. This follows the fulmenhq pattern where
 # FULMENHQ_FULMINAR_, FULMENHQ_GONEAT_, etc. are used for disambiguation.
-# Set NAMELENS_NAMELENS_RELEASE_TAG=vX.Y.Z before running release targets
-NAMELENS_NAMELENS_RELEASE_TAG ?= v$(VERSION)
+# Set NAMELENS_NAMELENS_RELEASE_TAG=vX.Y.Z explicitly before running release targets (PDR-0008: no default from VERSION)
+NAMELENS_NAMELENS_RELEASE_TAG ?=
 DIST_RELEASE ?= dist/release
 SIGNING_ENV_PREFIX ?= NAMELENS_NAMELENS
 
@@ -328,15 +328,22 @@ licenses: ## Show dependency license summary
 #   NAMELENS_NAMELENS_GPG_HOMEDIR   - GPG homedir containing signing key (required if PGP_KEY_ID set)
 # ─────────────────────────────────────────────────────────────────────────────
 
-release-guard-tag-version: ## Guard: verify RELEASE_TAG matches VERSION file
-	@tag="$(NAMELENS_NAMELENS_RELEASE_TAG)"; \
-	ver="v$(VERSION)"; \
-	if [ "$$tag" != "$$ver" ]; then \
-		echo "❌ Version mismatch: RELEASE_TAG=$$tag but VERSION file says $$ver" >&2; \
-		echo "   Either update VERSION file or set correct NAMELENS_NAMELENS_RELEASE_TAG" >&2; \
-		exit 1; \
-	fi; \
-	echo "✅ Version guard passed: $$tag"
+release-guard-tag-version: ## Guard: verify explicit NAMELENS_NAMELENS_RELEASE_TAG matches VERSION (no fallback)
+	@NAMELENS_NAMELENS_RELEASE_TAG="$(NAMELENS_NAMELENS_RELEASE_TAG)" ./scripts/release-guard-tag-version.sh
+
+release-anchors-check: ## Verify committed public keys against both fingerprint anchors (requires NAMELENS_NAMELENS_DECERNOR_BIN)
+	@./scripts/release-verify-committed-anchors.sh
+
+release-assets-check: ## Validate config/release/release-assets.json declaration
+	@python3 ./scripts/release-assets.py
+
+release-workflow-pin-check: ## Verify all GitHub Actions references are pinned to 40-char commit SHAs
+	@python3 ./scripts/check-workflow-action-pins.py .github/workflows
+
+release-provenance-check: release-workflow-pin-check release-anchors-check release-assets-check ## Check workflow pins, committed anchors, and asset declaration
+
+release-tooling-test: ## Run PDR-0008 release tooling positive and negative control tests
+	@./scripts/release-pdr0008.test.sh
 
 release-clean: ## Clean dist/release staging
 	@echo "🧹 Cleaning $(DIST_RELEASE)..."
