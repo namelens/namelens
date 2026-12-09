@@ -39,7 +39,7 @@ func (d *DomainChecker) whoisAllowed(tld string) bool {
 func (d *DomainChecker) cacheAllowed(source string, rdapAvailable, whoisAllowed, dnsAllowed bool) bool {
 	switch source {
 	case whoisSource:
-		return !rdapAvailable && whoisAllowed
+		return whoisAllowed
 	case dnsSource:
 		return !rdapAvailable && !whoisAllowed && dnsAllowed
 	default:

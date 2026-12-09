@@ -214,6 +214,63 @@ func TestDomainChecker_FailedLookupNeverAvailable(t *testing.T) {
 		require.Equal(t, core.AvailabilityAvailable, res.Available)
 	})
 
+	t.Run("WhoisFallbackResultReusedFromCacheOnRepeatCheck", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			body     string
+			expected core.Availability
+		}{
+			{"taken", "Domain Name: example.it\nRegistrar: Example Registrar\n", core.AvailabilityTaken},
+			{"available", "Status: AVAILABLE\nNo match for example.it\n", core.AvailabilityAvailable},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rdapCalls := 0
+				store := &stubBootstrapStore{
+					servers: map[string][]string{"it": {"https://rdap.org"}},
+				}
+				client := &rdap.Client{
+					HTTP: &http.Client{
+						Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+							rdapCalls++
+							return &http.Response{
+								StatusCode: http.StatusNotFound,
+								Header:     http.Header{},
+								Body:       io.NopCloser(strings.NewReader("not found")),
+								Request:    r,
+							}, nil
+						}),
+					},
+				}
+				dc := &DomainChecker{
+					Store:         store,
+					Client:        client,
+					UseCache:      true,
+					CachePolicy:   CachePolicy{AvailableTTL: 5 * 60_000_000_000, TakenTTL: 60 * 60_000_000_000},
+					RDAPOverrides: map[string][]string{},
+					WhoisCfg:      WhoisFallbackConfig{Enabled: true},
+					Whois: &honestyWhoisClient{
+						resp: &WhoisResponse{Server: "whois.nic.it", Body: tc.body},
+					},
+				}
+
+				first, err := dc.Check(context.Background(), "example.it")
+				require.NoError(t, err)
+				require.Equal(t, tc.expected, first.Available)
+				require.Equal(t, whoisSource, first.Provenance.Source)
+				require.False(t, first.Provenance.FromCache)
+				require.Equal(t, 1, rdapCalls)
+
+				// Second call must reuse cached WHOIS result without re-calling RDAP.
+				second, err := dc.Check(context.Background(), "example.it")
+				require.NoError(t, err)
+				require.Equal(t, tc.expected, second.Available)
+				require.Equal(t, whoisSource, second.Provenance.Source)
+				require.True(t, second.Provenance.FromCache)
+				require.Equal(t, 1, rdapCalls)
+			})
+		}
+	})
+
 	t.Run("WhoisTakenMarkerBeatsNotFoundSubstring", func(t *testing.T) {
 		body := "Domain Name: example.com\nRegistrant Organization: Not Found LLC\nStatus: active\n"
 		avail, _ := interpretWhois(body, normalizeWhoisPatterns(WhoisFallbackConfig{}))
