@@ -20,8 +20,9 @@ import (
 const rdapSource = "rdap"
 
 var defaultRDAPOverrides = map[string][]string{
-	"app": {"https://pubapi.registry.google/rdap", "https://www.rdap.net/rdap"},
-	"dev": {"https://pubapi.registry.google/rdap", "https://www.rdap.net/rdap"},
+	"app": {"https://pubapi.registry.google/rdap", "https://www.rdap.net/rdap", "https://rdap.org"},
+	"dev": {"https://pubapi.registry.google/rdap", "https://www.rdap.net/rdap", "https://rdap.org"},
+	"io":  {"https://rdap.identitydigital.services/rdap", "https://rdap.org"},
 }
 
 // DomainChecker performs RDAP availability checks for domains.
@@ -187,6 +188,13 @@ func (d *DomainChecker) Check(ctx context.Context, name string) (*core.CheckResu
 
 		if reqErr != nil {
 			if isNotFound(reqErr) || statusCode == 404 {
+				// An RDAP aggregator/redirector (rdap.org, rdap.net) returning 404
+				// without redirecting to an authoritative registry means it lacks a
+				// bootstrap entry for that TLD — never treat that as available.
+				if isRDAPAggregator(serverBase) && !didRedirectOffAggregator(resp, serverBase) {
+					lastResult = d.result(name, tld, core.AvailabilityUnknown, statusCode, "rdap aggregator returned 404 without authoritative redirect", nil, requestedAt, d.now(), rdapSource, server)
+					continue
+				}
 				result := d.result(name, tld, core.AvailabilityAvailable, statusCode, "rdap not found", nil, requestedAt, d.now(), rdapSource, server)
 				d.cacheResult(ctx, baseName, result)
 				return result, nil
@@ -226,6 +234,16 @@ func (d *DomainChecker) Check(ctx context.Context, name string) (*core.CheckResu
 
 	if lastResult == nil {
 		lastResult = d.result(name, tld, core.AvailabilityError, 0, fmt.Sprintf("no rdap servers responded successfully (tried %d server(s))", len(servers)), nil, requestedAt, d.now(), rdapSource, "")
+	}
+	// If all RDAP servers failed or returned unknown (e.g. DNS NXDOMAIN on a
+	// registry RDAP host, 429, or aggregator 404), try WHOIS fallback when
+	// enabled before returning an inconclusive RDAP result.
+	if whoisAllowed && (lastResult.Available == core.AvailabilityError || lastResult.Available == core.AvailabilityRateLimited || lastResult.Available == core.AvailabilityUnknown) {
+		whoisRes := d.checkWhois(ctx, name, tld, requestedAt)
+		if whoisRes != nil && (whoisRes.Available == core.AvailabilityAvailable || whoisRes.Available == core.AvailabilityTaken) {
+			d.cacheResult(ctx, baseName, whoisRes)
+			return whoisRes, nil
+		}
 	}
 	d.cacheResult(ctx, baseName, lastResult)
 	return lastResult, nil
@@ -412,6 +430,41 @@ func isNotFound(err error) bool {
 	}
 
 	return clientErr.Type == rdap.ObjectDoesNotExist
+}
+
+func isRDAPAggregator(serverBase string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(serverBase))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == "rdap.org" || host == "www.rdap.org" || host == "rdap.net" || host == "www.rdap.net"
+}
+
+func didRedirectOffAggregator(resp *rdap.Response, serverBase string) bool {
+	if resp == nil || len(resp.HTTP) == 0 {
+		return false
+	}
+	origURL, err := url.Parse(strings.TrimSpace(serverBase))
+	if err != nil {
+		return false
+	}
+	origHost := strings.ToLower(origURL.Hostname())
+	for _, entry := range resp.HTTP {
+		if entry == nil {
+			continue
+		}
+		finalURL := entry.URL
+		if entry.Response != nil && entry.Response.Request != nil && entry.Response.Request.URL != nil {
+			finalURL = entry.Response.Request.URL.String()
+		}
+		if parsed, err := url.Parse(finalURL); err == nil {
+			if h := strings.ToLower(parsed.Hostname()); h != "" && h != origHost && !isRDAPAggregator(finalURL) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *DomainChecker) cacheResult(ctx context.Context, name string, result *core.CheckResult) {

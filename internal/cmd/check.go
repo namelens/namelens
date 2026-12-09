@@ -509,7 +509,7 @@ enqueue:
 // entries so role-routed prompts also follow the override. Errors when the
 // provider key is unknown or disabled.
 func applyCheckProviderOverride(cfg ailink.Config, providerID string) (ailink.Config, error) {
-	providerID = strings.TrimSpace(providerID)
+	providerID = resolveProviderID(cfg.Providers, providerID)
 	if providerID == "" {
 		return cfg, nil
 	}

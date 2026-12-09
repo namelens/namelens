@@ -41,7 +41,7 @@ var providerTable = []providerInfo{
 		InstanceID:   "namelens-xai",
 		AIProvider:   "xai",
 		BaseURL:      "https://api.x.ai/v1",
-		DefaultModel: "grok-4-1-fast-reasoning",
+		DefaultModel: "grok-4.7",
 		AuthHeader:   "bearer",
 		TestEndpoint: true,
 	},
@@ -51,7 +51,7 @@ var providerTable = []providerInfo{
 		InstanceID:   "namelens-openai",
 		AIProvider:   "openai",
 		BaseURL:      "https://api.openai.com/v1",
-		DefaultModel: "gpt-4o",
+		DefaultModel: "gpt-6.2-sol",
 		AuthHeader:   "bearer",
 		TestEndpoint: true,
 	},
@@ -61,7 +61,7 @@ var providerTable = []providerInfo{
 		InstanceID:   "namelens-anthropic",
 		AIProvider:   "anthropic",
 		BaseURL:      "https://api.anthropic.com/v1",
-		DefaultModel: "claude-sonnet-4-6",
+		DefaultModel: "claude-sonnet-5-5",
 		AuthHeader:   "x-api-key",
 		TestEndpoint: false,
 	},
@@ -197,11 +197,11 @@ func selectProvider(stdout io.Writer, reader *bufio.Reader) (*providerInfo, erro
 	return &p, nil
 }
 
-// lookupProvider finds a provider by slug. Returns error for unknown slugs.
+// lookupProvider finds a provider by short slug or full instance ID.
 func lookupProvider(slug string) (*providerInfo, error) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	for _, p := range providerTable {
-		if p.Slug == slug {
+		if p.Slug == slug || strings.EqualFold(p.InstanceID, slug) {
 			return &p, nil
 		}
 	}

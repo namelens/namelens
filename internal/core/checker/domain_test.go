@@ -250,8 +250,9 @@ func (s *stubWhoisClient) Lookup(ctx context.Context, tld, domain string) (*Whoi
 func TestDomainCheckerWhoisFallback(t *testing.T) {
 	store := &stubBootstrapStore{}
 	checker := &DomainChecker{
-		Store:    store,
-		UseCache: true,
+		Store:         store,
+		UseCache:      true,
+		RDAPOverrides: map[string][]string{},
 		Whois: &stubWhoisClient{
 			response: &WhoisResponse{
 				Server: "whois.nic.io",

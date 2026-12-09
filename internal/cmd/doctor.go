@@ -7,18 +7,27 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/fulmenhq/gofulmen/crucible"
 	"github.com/fulmenhq/gofulmen/foundry"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 
-	"github.com/fulmenhq/gofulmen/crucible"
+	"github.com/namelens/namelens/internal/ailink"
 	"github.com/namelens/namelens/internal/config"
 	"github.com/namelens/namelens/internal/core/checker"
 	errwrap "github.com/namelens/namelens/internal/errors"
 	"github.com/namelens/namelens/internal/observability"
+)
+
+const defaultBootstrapMaxAge = 30 * 24 * time.Hour
+
+var (
+	doctorBootstrapMaxAge time.Duration
+	doctorStrict          bool
 )
 
 var doctorCmd = &cobra.Command{
@@ -133,11 +142,24 @@ var doctorCmd = &cobra.Command{
 					allChecks = false
 				} else if status.TLDCount == 0 {
 					observability.CLILogger.Warn(fmt.Sprintf("[7/%d] Checking bootstrap cache... ⚠️  empty (run 'namelens bootstrap update')", totalChecks))
+					allChecks = false
 				} else {
 					ageStr := formatTimeAgo(status.FetchedAt)
-					observability.CLILogger.Info(fmt.Sprintf("[7/%d] Checking bootstrap cache... ✅ %d TLDs (%s)", totalChecks, status.TLDCount, ageStr),
-						zap.Int("tld_count", status.TLDCount),
-						zap.Time("fetched_at", status.FetchedAt))
+					maxAge := doctorBootstrapMaxAge
+					if maxAge <= 0 {
+						maxAge = defaultBootstrapMaxAge
+					}
+					if isBootstrapStale(status.FetchedAt, time.Now().UTC(), maxAge) {
+						observability.CLILogger.Warn(fmt.Sprintf("[7/%d] Checking bootstrap cache... ⚠️  %d TLDs (%s — stale, threshold %s; run 'namelens bootstrap update')", totalChecks, status.TLDCount, ageStr, maxAge.Round(time.Hour)),
+							zap.Int("tld_count", status.TLDCount),
+							zap.Time("fetched_at", status.FetchedAt),
+							zap.Duration("max_age", maxAge))
+						allChecks = false
+					} else {
+						observability.CLILogger.Info(fmt.Sprintf("[7/%d] Checking bootstrap cache... ✅ %d TLDs (%s)", totalChecks, status.TLDCount, ageStr),
+							zap.Int("tld_count", status.TLDCount),
+							zap.Time("fetched_at", status.FetchedAt))
+					}
 				}
 			}
 		} else {
@@ -147,10 +169,13 @@ var doctorCmd = &cobra.Command{
 		// Check 8: AI backend
 		if cfgErr == nil {
 			if isAIBackendConfigured(cfg.AILink) {
-				observability.CLILogger.Info(fmt.Sprintf("[8/%d] Checking AI backend... ✅ configured", totalChecks))
+				observability.CLILogger.Info(fmt.Sprintf("[8/%d] Checking AI backend... ✅ configured (default: %s)", totalChecks, cfg.AILink.DefaultProvider))
 			} else {
 				observability.CLILogger.Warn(fmt.Sprintf("[8/%d] Checking AI backend... ⚠️  not configured (run 'namelens setup' or see docs)", totalChecks))
 				observability.CLILogger.Info("       Expert analysis, name generation, and suitability checks require an AI backend.")
+			}
+			for _, line := range formatConfiguredProviders(cfg.AILink) {
+				observability.CLILogger.Info("       " + line)
 			}
 		} else {
 			observability.CLILogger.Warn(fmt.Sprintf("[8/%d] Checking AI backend... ⚠️  skipped (config not loaded)", totalChecks))
@@ -168,6 +193,9 @@ var doctorCmd = &cobra.Command{
 		}
 		observability.CLILogger.Info("")
 		observability.CLILogger.Info("=== End Diagnostics ===")
+		if !allChecks && doctorStrict {
+			ExitWithCode(observability.CLILogger, foundry.ExitFailure, "Doctor checks failed in strict mode", errwrap.NewValidationError("doctor checks failed"))
+		}
 	},
 }
 
@@ -374,6 +402,9 @@ func init() {
 	doctorCmd.AddCommand(doctorResetCmd)
 	doctorCmd.AddCommand(doctorValidateCmd)
 
+	doctorCmd.Flags().DurationVar(&doctorBootstrapMaxAge, "bootstrap-max-age", defaultBootstrapMaxAge, "maximum RDAP bootstrap cache age before warning as stale")
+	doctorCmd.Flags().BoolVar(&doctorStrict, "strict", false, "exit non-zero when any diagnostic check warns or fails")
+
 	doctorInitCmd.Flags().BoolVar(&doctorInitForce, "force", false, "overwrite existing config file")
 	doctorInitCmd.Flags().StringVar(&doctorInitExpertKey, "expert-key", "", "set expert api key or use 'prompt' to enter")
 
@@ -445,7 +476,7 @@ func buildInitConfig(expertKey string) string {
 		"      ai_provider: xai",
 		"      base_url: https://api.x.ai/v1",
 		"      models:",
-		"        default: grok-4-1-fast-reasoning",
+		"        default: grok-4.7",
 		"      credentials:",
 		"        - label: default",
 		"          priority: 0",
@@ -459,7 +490,7 @@ func buildInitConfig(expertKey string) string {
 
 	lines = append(lines,
 		"expert:",
-		"  enabled: true",
+		"  enabled: false",
 		"  default_prompt: name-availability",
 	)
 
@@ -498,4 +529,54 @@ func envStatus(name string) string {
 		return "(set)"
 	}
 	return "(not set)"
+}
+
+func isBootstrapStale(fetchedAt, now time.Time, maxAge time.Duration) bool {
+	if fetchedAt.IsZero() || maxAge <= 0 {
+		return true
+	}
+	return now.Sub(fetchedAt) > maxAge
+}
+
+// formatConfiguredProviders returns non-secret diagnostic lines summarizing
+// each configured provider instance and its resolved model map.
+func formatConfiguredProviders(cfg ailink.Config) []string {
+	if len(cfg.Providers) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(cfg.Providers))
+	for id := range cfg.Providers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	lines := make([]string, 0, len(ids))
+	for _, id := range ids {
+		p := cfg.Providers[id]
+		state := "disabled"
+		if p.Enabled {
+			state = "enabled"
+		}
+		modelKeys := make([]string, 0, len(p.Models))
+		for k := range p.Models {
+			modelKeys = append(modelKeys, k)
+		}
+		sort.Strings(modelKeys)
+
+		modelPairs := make([]string, 0, len(modelKeys))
+		for _, k := range modelKeys {
+			modelPairs = append(modelPairs, fmt.Sprintf("%s=%s", k, p.Models[k]))
+		}
+		modelsSummary := "(none)"
+		if len(modelPairs) > 0 {
+			modelsSummary = strings.Join(modelPairs, ", ")
+		}
+
+		marker := ""
+		if id == cfg.DefaultProvider {
+			marker = " [default]"
+		}
+		lines = append(lines, fmt.Sprintf("provider %s (%s, %s)%s: models: %s", id, p.AIProvider, state, marker, modelsSummary))
+	}
+	return lines
 }
