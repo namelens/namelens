@@ -19,22 +19,39 @@ import (
 )
 
 var batchCmd = &cobra.Command{
-	Use:   "batch <file>",
+	Use:   "batch [file]",
 	Short: "Check multiple names from file",
 	Long:  "Read names from file (one per line) and check availability",
-	Args:  cobra.ExactArgs(1),
+	Args:  cobra.MaximumNArgs(1),
 	RunE:  runBatch,
 }
 
 func init() {
 	rootCmd.AddCommand(batchCmd)
 
+	batchCmd.Flags().StringP("file", "f", "", "File containing names (one per line)")
 	batchCmd.Flags().String("profile", "minimal", "Profile to use")
 	batchCmd.Flags().String("output-format", "table", "Output format: table, json, markdown")
 	batchCmd.Flags().String("out", "", "Write output to a file (default stdout)")
 	batchCmd.Flags().String("out-dir", "", "Write per-name outputs to a directory")
 	batchCmd.Flags().Bool("available-only", false, "Only show names fully available across all checks")
+	batchCmd.Flags().Bool("no-cache", false, "Skip cache lookup")
 	batchCmd.Flags().Int("concurrency", 3, "Concurrent checks")
+}
+
+func resolveBatchFile(args []string, fileFlag string) (string, error) {
+	hasFlag := strings.TrimSpace(fileFlag) != ""
+	hasPositional := len(args) > 0 && strings.TrimSpace(args[0]) != ""
+	if hasPositional && hasFlag {
+		return "", errors.New("specify names file as either positional argument or --file, not both")
+	}
+	if hasFlag {
+		return fileFlag, nil
+	}
+	if hasPositional {
+		return args[0], nil
+	}
+	return "", errors.New("names file is required (pass <file> or --file <file>)")
 }
 
 func runBatch(cmd *cobra.Command, args []string) error {
@@ -60,6 +77,20 @@ func runBatch(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	noCache, err := cmd.Flags().GetBool("no-cache")
+	if err != nil {
+		return err
+	}
+
+	fileFlag, err := cmd.Flags().GetString("file")
+	if err != nil {
+		return err
+	}
+	filePath, err := resolveBatchFile(args, fileFlag)
+	if err != nil {
+		return err
+	}
+
 	concurrency, err := cmd.Flags().GetInt("concurrency")
 	if err != nil {
 		return err
@@ -68,7 +99,7 @@ func runBatch(cmd *cobra.Command, args []string) error {
 		return errors.New("concurrency must be at least 1")
 	}
 
-	names, err := readNamesFile(args[0])
+	names, err := readNamesFile(filePath)
 	if err != nil {
 		return err
 	}
@@ -96,7 +127,7 @@ func runBatch(cmd *cobra.Command, args []string) error {
 		return errors.New("at least one check target is required")
 	}
 
-	orchestrator := buildOrchestrator(cfg, store, true)
+	orchestrator := buildOrchestrator(cfg, store, !noCache)
 
 	results, err := runBatchChecks(ctx, orchestrator, profile, names, concurrency)
 	if err != nil {

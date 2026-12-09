@@ -191,13 +191,215 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("generation failed: %w", err)
 	}
 
+	// Sanitize candidate slugs so malformed provider outputs (e.g. embedded spaces)
+	// are filtered out cleanly before JSON or formatted rendering.
+	rawOutput, dropped, err := sanitizeGenerateCandidates(response.Raw, responseSchemaRef(promptDef.Config.ResponseSchema))
+	if err != nil {
+		return fmt.Errorf("generation output invalid: %w", err)
+	}
+	if len(dropped) > 0 {
+		observability.CLILogger.Warn("Dropped malformed generated candidate name(s)",
+			zap.Strings("dropped", dropped))
+	}
+
 	// Output
 	if jsonOutput {
-		fmt.Println(string(response.Raw))
+		fmt.Println(string(rawOutput))
 		return nil
 	}
 
-	return printGenerateResults(response.Raw, concept, promptDef.Config.Slug, promptDef.Config.ResponseSchema)
+	return printGenerateResults(rawOutput, concept, promptDef.Config.Slug, promptDef.Config.ResponseSchema)
+}
+
+const shortDomainFinderSchemaRef = "ailink/v0/short-domain-finder-response"
+
+func isShortDomainSchema(schemaRef string) bool {
+	return strings.TrimSpace(schemaRef) == shortDomainFinderSchemaRef
+}
+
+func validateDomainName(domain string, requireDot bool) error {
+	if len(domain) < 1 || len(domain) > 253 {
+		return errors.New("domain must be 1-253 characters")
+	}
+	labels := strings.Split(domain, ".")
+	if requireDot && len(labels) < 2 {
+		return errors.New("domain must include a TLD")
+	}
+	for _, label := range labels {
+		if err := validateName(strings.ToLower(label)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateGeneratedCandidateName(name, schemaRef string) error {
+	if isShortDomainSchema(schemaRef) {
+		return validateDomainName(name, false)
+	}
+	return validateName(strings.ToLower(name))
+}
+
+func extractJSONObjectStringField(raw json.RawMessage, field string) (string, bool) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return "", false
+	}
+	for k := range obj {
+		if k != field && strings.EqualFold(k, field) {
+			return "", false
+		}
+	}
+	valRaw, ok := obj[field]
+	if !ok {
+		return "", false
+	}
+	var val string
+	if err := json.Unmarshal(valRaw, &val); err != nil {
+		return "", false
+	}
+	return val, true
+}
+
+func stripEnvelopeCaseAliases(envelope map[string]json.RawMessage, canonicalKeys ...string) bool {
+	modified := false
+	for k := range envelope {
+		for _, canonical := range canonicalKeys {
+			if k != canonical && strings.EqualFold(k, canonical) {
+				delete(envelope, k)
+				modified = true
+				break
+			}
+		}
+	}
+	return modified
+}
+
+// sanitizeGenerateCandidates filters out candidates whose name fails NameLens's
+// schema-appropriate validation and synchronizes top_recommendations against the
+// surviving candidates. Returns an error if a non-empty candidates array becomes
+// empty after filtering. If nothing is modified, raw is returned unchanged.
+func sanitizeGenerateCandidates(raw json.RawMessage, schemaRef string) (json.RawMessage, []string, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope == nil {
+		return raw, nil, nil
+	}
+	aliasStripped := stripEnvelopeCaseAliases(envelope, "candidates", "top_recommendations")
+	candRaw, hasCandidates := envelope["candidates"]
+	if !hasCandidates {
+		if aliasStripped {
+			out, err := json.MarshalIndent(envelope, "", "  ")
+			if err == nil {
+				return out, nil, nil
+			}
+		}
+		return raw, nil, nil
+	}
+
+	var candidates []json.RawMessage
+	if err := json.Unmarshal(candRaw, &candidates); err != nil {
+		return raw, nil, nil
+	}
+
+	validCandidates := make([]json.RawMessage, 0, len(candidates))
+	retainedNames := make(map[string]struct{}, len(candidates))
+	var dropped []string
+	candsModified := false
+
+	for _, item := range candidates {
+		name, ok := extractJSONObjectStringField(item, "name")
+		if !ok {
+			dropped = append(dropped, "<malformed>")
+			candsModified = true
+			continue
+		}
+		if err := validateGeneratedCandidateName(name, schemaRef); err != nil {
+			dropped = append(dropped, name)
+			candsModified = true
+			continue
+		}
+		retainedNames[strings.ToLower(name)] = struct{}{}
+		validCandidates = append(validCandidates, item)
+	}
+
+	if len(candidates) > 0 && len(validCandidates) == 0 {
+		return nil, dropped, fmt.Errorf("all %d generated candidate(s) failed name validation (%s)", len(candidates), strings.Join(dropped, ", "))
+	}
+
+	topsModified := false
+	var filteredTops []json.RawMessage
+	if topRaw, ok := envelope["top_recommendations"]; ok {
+		var tops []json.RawMessage
+		if err := json.Unmarshal(topRaw, &tops); err == nil {
+			filteredTops = make([]json.RawMessage, 0, len(tops))
+			shortDomain := isShortDomainSchema(schemaRef)
+			for _, item := range tops {
+				if shortDomain {
+					domain, ok := extractJSONObjectStringField(item, "domain")
+					if !ok || validateDomainName(domain, true) != nil {
+						topsModified = true
+						if ok {
+							dropped = append(dropped, domain)
+						} else {
+							dropped = append(dropped, "<malformed>")
+						}
+						continue
+					}
+					domLower := strings.ToLower(domain)
+					base := domLower[:strings.LastIndex(domLower, ".")]
+					_, baseOK := retainedNames[base]
+					_, fullOK := retainedNames[domLower]
+					if !baseOK && !fullOK {
+						topsModified = true
+						continue
+					}
+					filteredTops = append(filteredTops, item)
+					continue
+				}
+
+				name, ok := extractJSONObjectStringField(item, "name")
+				if !ok || validateGeneratedCandidateName(name, schemaRef) != nil {
+					topsModified = true
+					if ok {
+						dropped = append(dropped, name)
+					} else {
+						dropped = append(dropped, "<malformed>")
+					}
+					continue
+				}
+				if _, kept := retainedNames[strings.ToLower(name)]; !kept {
+					topsModified = true
+					continue
+				}
+				filteredTops = append(filteredTops, item)
+			}
+		}
+	}
+
+	if !candsModified && !topsModified && !aliasStripped {
+		return raw, nil, nil
+	}
+
+	if candsModified {
+		encodedCands, err := json.Marshal(validCandidates)
+		if err != nil {
+			return raw, nil, nil
+		}
+		envelope["candidates"] = encodedCands
+	}
+	if topsModified {
+		encodedTops, err := json.Marshal(filteredTops)
+		if err != nil {
+			return raw, nil, nil
+		}
+		envelope["top_recommendations"] = encodedTops
+	}
+
+	out, err := json.MarshalIndent(envelope, "", "  ")
+	if err != nil {
+		return raw, nil, nil
+	}
+	return out, dropped, nil
 }
 
 func applyGenerateProviderOverride(cfg ailink.Config, role, providerID string) (ailink.Config, error) {
