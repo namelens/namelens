@@ -4,6 +4,8 @@ package store
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/namelens/namelens/internal/config"
@@ -26,4 +28,24 @@ func TestOpenMemoryStore(t *testing.T) {
 			require.NoError(t, s.Close())
 		})
 	}
+}
+
+func TestOpenPlainPathWithURICharacters(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	literalPath := filepath.Join(dir, "db?_pragma=busy_timeout(1)#frag%20.sqlite")
+
+	s, err := Open(ctx, config.StoreConfig{
+		Driver: "sqlite",
+		Path:   literalPath,
+	})
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+
+	_, statErr := os.Stat(literalPath)
+	require.NoError(t, statErr, "expected literal filename on disk without URI query interpretation")
+
+	var busyTimeout int
+	require.NoError(t, s.DB.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout))
+	require.GreaterOrEqual(t, busyTimeout, 5000)
 }

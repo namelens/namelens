@@ -81,6 +81,15 @@ func (s *Store) Driver() string {
 	return s.driver
 }
 
+// allowedSQLiteURIParams is the explicit allowlist of non-executable SQLite URI
+// query parameters permitted on user-supplied file: DSNs. Executable parameters
+// such as _pragma are intentionally excluded.
+var allowedSQLiteURIParams = map[string]struct{}{
+	"cache":     {},
+	"mode":      {},
+	"immutable": {},
+}
+
 func buildSQLiteDSN(cfg config.StoreConfig) (string, error) {
 	if strings.TrimSpace(cfg.URL) != "" {
 		return "", errors.New("remote store url is not supported by the local sqlite driver")
@@ -91,7 +100,8 @@ func buildSQLiteDSN(cfg config.StoreConfig) (string, error) {
 		return "", errors.New("store path is required")
 	}
 
-	if strings.HasPrefix(path, "libsql:") {
+	lower := strings.ToLower(path)
+	if strings.HasPrefix(lower, "libsql:") {
 		return "", errors.New("remote libsql path is not supported by the local sqlite driver")
 	}
 
@@ -99,21 +109,65 @@ func buildSQLiteDSN(cfg config.StoreConfig) (string, error) {
 		return path, nil
 	}
 
-	if strings.HasPrefix(path, "file:") {
-		localPath, err := extractFilePath(path)
-		if err != nil {
-			return "", err
+	if strings.HasPrefix(lower, "file:") {
+		return validateFileURI(path)
+	}
+
+	cleaned := filepath.Clean(path)
+	if err := ensureStoreDir(cleaned); err != nil {
+		return "", err
+	}
+	return "file:" + escapeSQLiteURIPath(cleaned), nil
+}
+
+func validateFileURI(raw string) (string, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid sqlite file uri: %w", err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "file") {
+		return "", fmt.Errorf("unsupported sqlite uri scheme: %s", parsed.Scheme)
+	}
+	if parsed.Host != "" && parsed.Host != "localhost" {
+		return "", fmt.Errorf("unsupported sqlite uri host: %s", parsed.Host)
+	}
+	if parsed.Fragment != "" {
+		return "", errors.New("sqlite file uri fragments are not allowed")
+	}
+
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("invalid sqlite file uri query: %w", err)
+	}
+	for key := range query {
+		if _, ok := allowedSQLiteURIParams[strings.ToLower(key)]; !ok {
+			return "", fmt.Errorf("disallowed sqlite uri query parameter: %s", key)
 		}
+	}
+
+	localPath, err := extractFilePath(raw)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(localPath) == "" {
+		return "", errors.New("sqlite file uri path is required")
+	}
+	if localPath != ":memory:" {
 		if err := ensureStoreDir(localPath); err != nil {
 			return "", err
 		}
-		return path, nil
 	}
 
-	if err := ensureStoreDir(path); err != nil {
-		return "", err
+	return raw, nil
+}
+
+func escapeSQLiteURIPath(cleaned string) string {
+	slashed := filepath.ToSlash(cleaned)
+	parts := strings.Split(slashed, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
 	}
-	return "file:" + filepath.Clean(path), nil
+	return strings.Join(parts, "/")
 }
 
 func extractFilePath(dsn string) (string, error) {
@@ -139,7 +193,7 @@ func configureLocalSQLite(ctx context.Context, db *sql.DB, dsn string, cfg confi
 	if dsn == ":memory:" {
 		return nil
 	}
-	if !strings.HasPrefix(dsn, "file:") {
+	if !strings.HasPrefix(strings.ToLower(dsn), "file:") {
 		return nil
 	}
 

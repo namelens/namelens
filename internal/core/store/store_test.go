@@ -19,12 +19,11 @@ func TestBuildSQLiteDSN(t *testing.T) {
 	})
 
 	t.Run("RemoteLibsqlPathRejected", func(t *testing.T) {
-		cfg := config.StoreConfig{
-			Path: "libsql://example.turso.io",
+		for _, p := range []string{"libsql://example.turso.io", "LIBSQL://example.turso.io"} {
+			cfg := config.StoreConfig{Path: p}
+			_, err := buildSQLiteDSN(cfg)
+			require.Error(t, err)
 		}
-
-		_, err := buildSQLiteDSN(cfg)
-		require.Error(t, err)
 	})
 
 	t.Run("PathWithFilePrefix", func(t *testing.T) {
@@ -33,6 +32,39 @@ func TestBuildSQLiteDSN(t *testing.T) {
 		dsn, err := buildSQLiteDSN(cfg)
 		require.NoError(t, err)
 		require.Equal(t, "file:./namelens.db", dsn)
+	})
+
+	t.Run("FileURIAllowlistedParams", func(t *testing.T) {
+		cfg := config.StoreConfig{Path: "file:./namelens.db?cache=shared&mode=rwc"}
+
+		dsn, err := buildSQLiteDSN(cfg)
+		require.NoError(t, err)
+		require.Equal(t, "file:./namelens.db?cache=shared&mode=rwc", dsn)
+	})
+
+	t.Run("FileURIDisallowedParamsRejected", func(t *testing.T) {
+		cases := []string{
+			"file:./namelens.db?_pragma=journal_mode(DELETE)",
+			"file:./namelens.db?_PRAGMA=busy_timeout(1)",
+			"file:./namelens.db?unknown_param=1",
+			"file:./namelens.db#fragment",
+			"file://evil.example/namelens.db",
+		}
+		for _, c := range cases {
+			_, err := buildSQLiteDSN(config.StoreConfig{Path: c})
+			require.Error(t, err, "expected error for %s", c)
+		}
+	})
+
+	t.Run("PlainPathEscapesURIDelimiters", func(t *testing.T) {
+		dir := t.TempDir()
+		raw := dir + "/my?db&_pragma=foreign_keys(0)#frag%20.sqlite"
+		dsn, err := buildSQLiteDSN(config.StoreConfig{Path: raw})
+		require.NoError(t, err)
+		require.NotContains(t, dsn, "?_pragma")
+		require.Contains(t, dsn, "%3F")
+		require.Contains(t, dsn, "%23")
+		require.Contains(t, dsn, "%2520")
 	})
 
 	t.Run("PathMissing", func(t *testing.T) {
