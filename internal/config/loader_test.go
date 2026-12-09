@@ -66,7 +66,7 @@ func TestLoad(t *testing.T) {
 		assert.Equal(t, 10*time.Second, cfg.Server.ShutdownTimeout)
 
 		// Verify store defaults
-		assert.Equal(t, "libsql", cfg.Store.Driver)
+		assert.Equal(t, "sqlite", cfg.Store.Driver)
 		expectedStorePath := filepath.Join(gfconfig.GetAppDataDir("namelens"), "namelens.db")
 		assert.Equal(t, expectedStorePath, cfg.Store.Path)
 		assert.Equal(t, "", cfg.Store.URL)

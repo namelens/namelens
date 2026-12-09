@@ -256,10 +256,9 @@ make test          # Run tests
 make clean         # Clean artifacts
 ```
 
-Note: The libsql store uses `github.com/tursodatabase/go-libsql`, which requires
-`CGO_ENABLED=1` and supports precompiled libraries for darwin/linux amd64/arm64.
-For musl-based images, use a glibc-based base image or provide compatible libsql
-artifacts. See `docs/operations/builds.md`.
+Note: The local store uses pure-Go SQLite (`modernc.org/sqlite`). Process
+discovery via `sysprims` uses CGO (`-tags sysprims_shared`); see
+`docs/operations/builds.md`.
 
 ## Architecture
 
@@ -273,7 +272,7 @@ internal/
   core/                 # Business logic
     checker/            # Availability checkers (domain, npm, github, etc.)
     engine/             # Orchestration, rate limiting, profiles
-    store/              # Database (libsql/Turso)
+    store/              # Local SQLite database (modernc.org/sqlite)
   server/               # HTTP server and Control Plane API
   config/               # Configuration management
 config/namelens/       # Default configuration

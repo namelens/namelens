@@ -63,6 +63,7 @@ func findProjectRoot() (string, error) {
 			if !filepath.IsAbs(boundary) {
 				continue
 			}
+			// #nosec G703 -- CI workspace boundary env var is cleaned, verified absolute, and checked as parent of cwd
 			st, err := os.Stat(boundary)
 			if err != nil || !st.IsDir() {
 				continue

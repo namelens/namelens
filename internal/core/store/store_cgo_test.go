@@ -4,6 +4,8 @@ package store
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/namelens/namelens/internal/config"
@@ -12,14 +14,62 @@ import (
 
 func TestOpenMemoryStore(t *testing.T) {
 	ctx := context.Background()
-	cfg := config.StoreConfig{
-		Driver: "libsql",
-		Path:   ":memory:",
-	}
+	for _, driver := range []string{"sqlite", "libsql", ""} {
+		t.Run("driver_"+driver, func(t *testing.T) {
+			cfg := config.StoreConfig{
+				Driver: driver,
+				Path:   ":memory:",
+			}
 
-	store, err := Open(ctx, cfg)
+			s, err := Open(ctx, cfg)
+			require.NoError(t, err)
+			require.NotNil(t, s)
+			require.Equal(t, "sqlite", s.Driver())
+			require.NoError(t, s.Close())
+		})
+	}
+}
+
+func TestOpenPlainPathWithURICharacters(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	literalPath := filepath.Join(dir, "db?_pragma=busy_timeout(1)#frag%20.sqlite")
+
+	s, err := Open(ctx, config.StoreConfig{
+		Driver: "sqlite",
+		Path:   literalPath,
+	})
 	require.NoError(t, err)
-	require.NotNil(t, store)
-	require.Equal(t, "libsql", store.Driver())
-	require.NoError(t, store.Close())
+	defer func() { _ = s.Close() }()
+
+	_, statErr := os.Stat(literalPath)
+	require.NoError(t, statErr, "expected literal filename on disk without URI query interpretation")
+
+	var busyTimeout int
+	require.NoError(t, s.DB.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout))
+	require.GreaterOrEqual(t, busyTimeout, 5000)
+}
+
+func TestOpenUppercaseFileURIRemainsReadOnly(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ro.sqlite")
+
+	// Seed a valid SQLite file first.
+	rw, err := Open(ctx, config.StoreConfig{Driver: "sqlite", Path: dbPath})
+	require.NoError(t, err)
+	_, err = rw.DB.ExecContext(ctx, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+	require.NoError(t, err)
+	require.NoError(t, rw.Close())
+
+	// Uppercase FILE: scheme must canonicalize to file: and enforce mode=ro.
+	ro, err := Open(ctx, config.StoreConfig{
+		Driver: "sqlite",
+		Path:   "FILE:" + dbPath + "?mode=ro",
+	})
+	require.NoError(t, err)
+	defer func() { _ = ro.Close() }()
+
+	_, err = ro.DB.ExecContext(ctx, "INSERT INTO t (id) VALUES (1)")
+	require.Error(t, err, "expected write to fail on read-only FILE: URI")
 }

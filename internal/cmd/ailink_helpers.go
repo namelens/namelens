@@ -86,6 +86,7 @@ func findRepoRoot() (string, error) {
 			if !filepath.IsAbs(boundary) {
 				continue
 			}
+			// #nosec G703 -- CI workspace boundary env var is cleaned, verified absolute, and checked as parent of cwd
 			st, err := os.Stat(boundary)
 			if err != nil || !st.IsDir() {
 				continue
@@ -116,6 +117,7 @@ func findRepoRoot() (string, error) {
 
 // isNamelensRoot returns true if the directory contains namelens schema assets.
 func isNamelensRoot(root string) bool {
+	// #nosec G703 -- root comes from pathfinder.FindRepositoryRoot within bounded cwd/CI workspace
 	_, err := os.Stat(filepath.Join(root, "schemas", "ailink", "v0"))
 	return err == nil
 }

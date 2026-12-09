@@ -16,7 +16,7 @@ server:
   shutdown_timeout: 10s
 # Store Configuration
 store:
-  driver: libsql
+  driver: sqlite
   # Path is set at runtime to the XDG data dir when unset.
   path: ""
   url: ""

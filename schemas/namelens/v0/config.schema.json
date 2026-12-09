@@ -36,6 +36,7 @@
         "driver": {
           "type": "string",
           "enum": [
+            "sqlite",
             "libsql"
           ]
         },

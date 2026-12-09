@@ -14,7 +14,7 @@ jobs:
   format-check:
     runs-on: ubuntu-latest-x64-s
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.4.0
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.19
       # goneat-tools-runner-glibc is a full CI runner image.
       # Use UID 1001 to match GitHub-hosted runner workspace ownership.
       options: --user 1001
@@ -46,7 +46,7 @@ jobs:
     needs: [format-check]
     runs-on: ubuntu-latest-x64-s
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.4.0
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.19
       # goneat-tools-runner-glibc is a full CI runner image.
       # Use UID 1001 to match GitHub-hosted runner workspace ownership.
       options: --user 1001
@@ -79,7 +79,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25.x"
+          go-version-file: go.mod
       - name: Verify runner + Go toolchain
         run: |
           set -euo pipefail

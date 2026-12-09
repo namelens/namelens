@@ -11,12 +11,15 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/tursodatabase/go-libsql"
+	_ "modernc.org/sqlite"
 
 	"github.com/namelens/namelens/internal/config"
 )
 
-const driverLibsql = "libsql"
+const (
+	driverSQLite = "sqlite"
+	driverLibsql = "libsql" // legacy config alias mapped to local sqlite
+)
 
 // Store wraps the database connection for NameLens.
 type Store struct {
@@ -27,8 +30,8 @@ type Store struct {
 // Open initializes a store connection using the provided configuration.
 func Open(ctx context.Context, cfg config.StoreConfig) (*Store, error) {
 	driver := strings.TrimSpace(cfg.Driver)
-	if driver == "" {
-		driver = driverLibsql
+	if driver == "" || driver == driverLibsql {
+		driver = driverSQLite
 	}
 
 	if ctx == nil {
@@ -36,19 +39,19 @@ func Open(ctx context.Context, cfg config.StoreConfig) (*Store, error) {
 	}
 
 	switch driver {
-	case driverLibsql:
-		dsn, err := buildLibsqlDSN(cfg)
+	case driverSQLite:
+		dsn, err := buildSQLiteDSN(cfg)
 		if err != nil {
 			return nil, err
 		}
 
-		db, err := sql.Open(driverLibsql, dsn)
+		db, err := sql.Open(driverSQLite, dsn)
 		if err != nil {
-			return nil, fmt.Errorf("open libsql store: %w", err)
+			return nil, fmt.Errorf("open sqlite store: %w", err)
 		}
 		if err := db.PingContext(ctx); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("ping libsql store: %w", err)
+			return nil, fmt.Errorf("ping sqlite store: %w", err)
 		}
 
 		if err := configureLocalSQLite(ctx, db, dsn, cfg); err != nil {
@@ -78,58 +81,99 @@ func (s *Store) Driver() string {
 	return s.driver
 }
 
-func buildLibsqlDSN(cfg config.StoreConfig) (string, error) {
-	if dsn := strings.TrimSpace(cfg.URL); dsn != "" {
-		return addAuthToken(dsn, cfg.AuthToken)
+// allowedSQLiteURIParams is the explicit allowlist of non-executable SQLite URI
+// query parameters permitted on user-supplied file: DSNs. Executable parameters
+// such as _pragma are intentionally excluded.
+var allowedSQLiteURIParams = map[string]struct{}{
+	"cache":     {},
+	"mode":      {},
+	"immutable": {},
+}
+
+func buildSQLiteDSN(cfg config.StoreConfig) (string, error) {
+	if strings.TrimSpace(cfg.URL) != "" {
+		return "", errors.New("remote store url is not supported by the local sqlite driver")
 	}
 
 	path := strings.TrimSpace(cfg.Path)
 	if path == "" {
-		return "", errors.New("store path or url is required")
+		return "", errors.New("store path is required")
+	}
+
+	lower := strings.ToLower(path)
+	if strings.HasPrefix(lower, "libsql:") {
+		return "", errors.New("remote libsql path is not supported by the local sqlite driver")
 	}
 
 	if path == ":memory:" {
 		return path, nil
 	}
 
-	if strings.HasPrefix(path, "file:") {
-		localPath, err := extractFilePath(path)
-		if err != nil {
-			return "", err
+	if strings.HasPrefix(lower, "file:") {
+		return validateFileURI(path)
+	}
+
+	cleaned := filepath.Clean(path)
+	if err := ensureStoreDir(cleaned); err != nil {
+		return "", err
+	}
+	return "file:" + escapeSQLiteURIPath(cleaned), nil
+}
+
+func validateFileURI(raw string) (string, error) {
+	// Canonicalize scheme to lowercase "file:" because modernc.org/sqlite checks
+	// the "file:" prefix case-sensitively.
+	canonical := "file:" + raw[len("file:"):]
+
+	parsed, err := url.Parse(canonical)
+	if err != nil {
+		return "", fmt.Errorf("invalid sqlite file uri: %w", err)
+	}
+	if parsed.Scheme != "file" {
+		return "", fmt.Errorf("unsupported sqlite uri scheme: %s", parsed.Scheme)
+	}
+	if parsed.Host != "" && parsed.Host != "localhost" {
+		return "", fmt.Errorf("unsupported sqlite uri host: %s", parsed.Host)
+	}
+	if parsed.Fragment != "" {
+		return "", errors.New("sqlite file uri fragments are not allowed")
+	}
+
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("invalid sqlite file uri query: %w", err)
+	}
+	for key := range query {
+		// SQLite URI parameter names are case-sensitive; reject non-canonical casing
+		// rather than letting SQLite silently ignore parameters like MODE=ro.
+		if _, ok := allowedSQLiteURIParams[key]; !ok {
+			return "", fmt.Errorf("disallowed sqlite uri query parameter: %s", key)
 		}
+	}
+
+	localPath, err := extractFilePath(canonical)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(localPath) == "" {
+		return "", errors.New("sqlite file uri path is required")
+	}
+	if localPath != ":memory:" {
 		if err := ensureStoreDir(localPath); err != nil {
 			return "", err
 		}
-		return path, nil
 	}
 
-	if strings.HasPrefix(path, "libsql:") {
-		return path, nil
-	}
-
-	if err := ensureStoreDir(path); err != nil {
-		return "", err
-	}
-	return "file:" + filepath.Clean(path), nil
+	return canonical, nil
 }
 
-func addAuthToken(dsn string, token string) (string, error) {
-	if strings.TrimSpace(token) == "" {
-		return dsn, nil
+func escapeSQLiteURIPath(cleaned string) string {
+	slashed := filepath.ToSlash(cleaned)
+	parts := strings.Split(slashed, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
 	}
-
-	parsed, err := url.Parse(dsn)
-	if err != nil {
-		return "", fmt.Errorf("invalid store url: %w", err)
-	}
-
-	query := parsed.Query()
-	if query.Get("authToken") == "" {
-		query.Set("authToken", token)
-		parsed.RawQuery = query.Encode()
-	}
-
-	return parsed.String(), nil
+	return strings.Join(parts, "/")
 }
 
 func extractFilePath(dsn string) (string, error) {
@@ -155,7 +199,7 @@ func configureLocalSQLite(ctx context.Context, db *sql.DB, dsn string, cfg confi
 	if dsn == ":memory:" {
 		return nil
 	}
-	if !strings.HasPrefix(dsn, "file:") {
+	if !strings.HasPrefix(strings.ToLower(dsn), "file:") {
 		return nil
 	}
 

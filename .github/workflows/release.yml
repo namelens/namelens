@@ -12,9 +12,9 @@
 #   make release-sign        # Sign checksums with minisign
 #   make release-upload      # Upload checksums/signature and publish release
 #
-# go-libsql requires CGO and only supports:
+# CGO (sysprims) requires native runners for:
 #   - linux/amd64, linux/arm64 (glibc)
-#   - darwin/arm64 (Apple Silicon only - no Intel Mac support)
+#   - darwin/arm64 (Apple Silicon)
 #
 name: Release
 on:
@@ -76,7 +76,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25.x"
+          go-version-file: go.mod
       - name: Build binary
         run: |
           COMMIT=$(git rev-parse --short HEAD)
@@ -98,7 +98,6 @@ jobs:
           path: dist/${{ env.BINARY_NAME }}-linux-${{ matrix.arch }}
           retention-days: 1
   # Build macOS binary (native runner for CGO)
-  # Note: go-libsql only supports darwin/arm64 (Apple Silicon)
   build-darwin:
     needs: validate
     runs-on: macos-latest
@@ -113,7 +112,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25.x"
+          go-version-file: go.mod
       - name: Build binary
         run: |
           COMMIT=$(git rev-parse --short HEAD)
@@ -178,4 +177,4 @@ jobs:
             | `namelens-linux-arm64` | Linux ARM64 (glibc) |
             | `namelens-darwin-arm64` | macOS Apple Silicon |
 
-            **Note:** macOS Intel is not supported due to go-libsql limitations.
+            **Note:** macOS release binaries target Apple Silicon (`darwin/arm64`).

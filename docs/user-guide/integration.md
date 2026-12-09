@@ -357,10 +357,6 @@ export NAMELENS_LOG_LEVEL=info
 export NAMELENS_DB_PATH=/var/lib/namelens/namelens.db
 export NAMELENS_CONTROL_PLANE_API_KEY=nlcp_your_secret_key
 
-# Use Turso for shared state
-export NAMELENS_DB_URL=libsql://your-db.turso.io
-export NAMELENS_DB_AUTH_TOKEN=your-auth-token
-
 namelens serve --bind=0.0.0.0:8080
 ```
 

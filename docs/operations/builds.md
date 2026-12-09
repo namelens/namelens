@@ -1,17 +1,19 @@
 # Build and Runtime Requirements
 
-NameLens depends on `go-libsql`, which requires CGO and a glibc-based runtime.
+NameLens uses pure-Go SQLite (`modernc.org/sqlite`) for local storage and
+`sysprims` (Rust FFI via CGO) for daemon process discovery, which requires CGO
+and a glibc-based runtime on Linux.
 
 ## Requirements
 
-- **CGO required**: `CGO_ENABLED=1` for builds.
+- **CGO required**: `CGO_ENABLED=1` for builds (for `sysprims` FFI).
 - **glibc required**: Linux builds must run on glibc-based images/distros.
-- **Unsupported**: Alpine/musl (unless you provide a custom libsql build).
+- **Unsupported**: Alpine/musl.
 
 ## Go Build Tags (Important)
 
-NameLens uses Rust FFI libraries (via CGO). To avoid Rust static library symbol
-collisions, builds and tests should use the shared-library mode for sysprims.
+NameLens uses `sysprims` via CGO. Builds and tests should use the shared-library
+mode for `sysprims`.
 
 - **Use the Make targets**: `make test`, `make check`, `make build` (these set
   the correct tags).
@@ -27,15 +29,10 @@ go test -tags sysprims_shared ./...
 CGO_ENABLED=1 go build -tags sysprims_shared -o bin/namelens ./cmd/namelens
 ```
 
-If you run `go test` without `-tags sysprims_shared`, you may see a linker
-failure like:
-
-```
-duplicate symbol '_rust_eh_personality'
-```
-
-This happens when both `go-libsql` and `sysprims` are linked as Rust static
-archives in the same test binary.
+If you run `go test` or `go build` without `-tags sysprims_shared`, the build
+links the static `sysprims` Rust archive, which can fail on newer Go toolchains
+(Go 1.26.11+) due to strict cgo LTO section checks. Always pass
+`-tags sysprims_shared` (or use the Makefile targets).
 
 ### IDE/Test Runner Note
 
