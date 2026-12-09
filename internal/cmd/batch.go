@@ -40,19 +40,16 @@ func init() {
 }
 
 func resolveBatchFile(args []string, fileFlag string) (string, error) {
-	fileFlag = strings.TrimSpace(fileFlag)
-	var positional string
-	if len(args) > 0 {
-		positional = strings.TrimSpace(args[0])
-	}
-	if positional != "" && fileFlag != "" {
+	hasFlag := strings.TrimSpace(fileFlag) != ""
+	hasPositional := len(args) > 0 && strings.TrimSpace(args[0]) != ""
+	if hasPositional && hasFlag {
 		return "", errors.New("specify names file as either positional argument or --file, not both")
 	}
-	if fileFlag != "" {
+	if hasFlag {
 		return fileFlag, nil
 	}
-	if positional != "" {
-		return positional, nil
+	if hasPositional {
+		return args[0], nil
 	}
 	return "", errors.New("names file is required (pass <file> or --file <file>)")
 }
