@@ -191,13 +191,98 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("generation failed: %w", err)
 	}
 
+	// Sanitize candidate slugs so malformed provider outputs (e.g. embedded spaces)
+	// are filtered out cleanly before JSON or formatted rendering.
+	rawOutput, dropped := sanitizeGenerateCandidates(response.Raw)
+	if len(dropped) > 0 {
+		observability.CLILogger.Warn("Dropped malformed generated candidate name(s)",
+			zap.Strings("dropped", dropped))
+	}
+
 	// Output
 	if jsonOutput {
-		fmt.Println(string(response.Raw))
+		fmt.Println(string(rawOutput))
 		return nil
 	}
 
-	return printGenerateResults(response.Raw, concept, promptDef.Config.Slug, promptDef.Config.ResponseSchema)
+	return printGenerateResults(rawOutput, concept, promptDef.Config.Slug, promptDef.Config.ResponseSchema)
+}
+
+// sanitizeGenerateCandidates filters out candidates whose name fails NameLens's
+// canonical slug validation (lowercase alphanumeric with optional internal
+// hyphens, 1-63 chars). If all candidates are valid or the payload has no
+// candidates array, raw is returned unchanged.
+func sanitizeGenerateCandidates(raw json.RawMessage) (json.RawMessage, []string) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return raw, nil
+	}
+	candRaw, hasCandidates := envelope["candidates"]
+	if !hasCandidates {
+		return raw, nil
+	}
+
+	var candidates []json.RawMessage
+	if err := json.Unmarshal(candRaw, &candidates); err != nil {
+		return raw, nil
+	}
+
+	validCandidates := make([]json.RawMessage, 0, len(candidates))
+	var dropped []string
+	droppedSet := make(map[string]struct{})
+
+	for _, item := range candidates {
+		var meta struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(item, &meta); err != nil {
+			validCandidates = append(validCandidates, item)
+			continue
+		}
+		if err := validateName(meta.Name); err != nil {
+			dropped = append(dropped, meta.Name)
+			droppedSet[meta.Name] = struct{}{}
+			continue
+		}
+		validCandidates = append(validCandidates, item)
+	}
+
+	if len(dropped) == 0 {
+		return raw, nil
+	}
+
+	encodedCands, err := json.Marshal(validCandidates)
+	if err != nil {
+		return raw, nil
+	}
+	envelope["candidates"] = encodedCands
+
+	if topRaw, ok := envelope["top_recommendations"]; ok {
+		var tops []json.RawMessage
+		if err := json.Unmarshal(topRaw, &tops); err == nil {
+			filteredTops := make([]json.RawMessage, 0, len(tops))
+			for _, item := range tops {
+				var meta struct {
+					Name string `json:"name"`
+				}
+				if err := json.Unmarshal(item, &meta); err == nil {
+					if _, isDropped := droppedSet[meta.Name]; isDropped {
+						continue
+					}
+				}
+				filteredTops = append(filteredTops, item)
+			}
+			if encodedTops, err := json.Marshal(filteredTops); err == nil {
+				envelope["top_recommendations"] = encodedTops
+			}
+		}
+	}
+
+	out, err := json.MarshalIndent(envelope, "", "  ")
+	if err != nil {
+		return raw, nil
+	}
+	return out, dropped
 }
 
 func applyGenerateProviderOverride(cfg ailink.Config, role, providerID string) (ailink.Config, error) {
