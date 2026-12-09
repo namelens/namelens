@@ -61,6 +61,13 @@ Guidelines:
 7. **Violence/Aggression**: Associations with harm, weapons, or conflict?
 8. **Legal Concerns**: Regulated terms, protected designations, or trademark-like conflicts?
 
+**Trademark Distinctiveness & Descriptiveness Scoring**:
+
+- In a trademark and coined-brand context, **descriptiveness is a registrability penalty, not a positive**.
+- Do NOT award high suitability scores (e.g. 85–100) to merely descriptive or generic compound names that directly describe the product or function (such as naming a data-rendering tool "DataRender"). Cap merely descriptive names below 70, flag the registrability weakness under `risk_assessment.legal`, and note it in `recommendations.caveats`.
+- Coined, fanciful, arbitrary, or suggestive names should not be penalized for lacking literal descriptive meaning.
+- Deterministic availability checks (RDAP, WHOIS, package registries) remain authoritative over narrative commentary.
+
 **Severity Levels**:
 
 - **blocker**: Do not use - clear offense or legal issue

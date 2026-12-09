@@ -16,7 +16,7 @@ import (
 const (
 	defaultBaseURL   = "https://api.anthropic.com/v1"
 	anthropicVersion = "2023-06-01"
-	defaultMaxTokens = 4096
+	defaultMaxTokens = 16384
 )
 
 // Client implements the Anthropic Claude driver via direct HTTP.

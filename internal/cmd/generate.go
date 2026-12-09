@@ -206,7 +206,7 @@ func applyGenerateProviderOverride(cfg ailink.Config, role, providerID string) (
 		return cfg, fmt.Errorf("provider override requires a role")
 	}
 
-	providerID = strings.TrimSpace(providerID)
+	providerID = resolveProviderID(cfg.Providers, providerID)
 	if providerID == "" {
 		return cfg, nil
 	}

@@ -61,7 +61,7 @@ ailink:
       selection_policy: priority
       base_url: https://api.x.ai/v1
       models:
-        default: grok-4-1-fast-reasoning
+        default: grok-4.7
       capabilities:
         tools: true
         images: false
