@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openrdap/rdap"
 	"github.com/stretchr/testify/require"
@@ -18,6 +19,23 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+type cachingBootstrapStore struct {
+	stubBootstrapStore
+}
+
+func (s *cachingBootstrapStore) SetCachedResult(_ context.Context, name string, result *core.CheckResult, _ time.Duration) error {
+	if s.cached == nil {
+		s.cached = make(map[string]*core.CheckResult)
+	}
+	if result == nil {
+		return nil
+	}
+	copied := *result
+	key := name + "|" + string(result.CheckType) + "|" + result.TLD
+	s.cached[key] = &copied
+	return nil
 }
 
 type honestyWhoisClient struct {
@@ -225,8 +243,10 @@ func TestDomainChecker_FailedLookupNeverAvailable(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rdapCalls := 0
-				store := &stubBootstrapStore{
-					servers: map[string][]string{"it": {"https://rdap.org"}},
+				store := &cachingBootstrapStore{
+					stubBootstrapStore: stubBootstrapStore{
+						servers: map[string][]string{"it": {"https://rdap.org"}},
+					},
 				}
 				client := &rdap.Client{
 					HTTP: &http.Client{
