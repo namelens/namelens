@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -87,36 +88,64 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) ensureColumn(ctx context.Context, table, column, columnDef string) error {
-	rows, err := s.DB.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
-	if err != nil {
-		return fmt.Errorf("inspect %s schema: %w", table, err)
-	}
-	defer rows.Close() // nolint:errcheck // best-effort cleanup on SQL rows
+func (s *Store) hasColumn(ctx context.Context, table, column string) (bool, error) {
+	var found bool
+	err := retrySQLiteBusy(ctx, 5*time.Second, func(callCtx context.Context) error {
+		rows, err := s.DB.QueryContext(callCtx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+		if err != nil {
+			return fmt.Errorf("inspect %s schema: %w", table, err)
+		}
+		defer rows.Close() // nolint:errcheck // best-effort cleanup on SQL rows
 
-	for rows.Next() {
-		var (
-			cid     int
-			name    string
-			colType string
-			notNull int
-			dflt    sql.NullString
-			pk      int
-		)
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+		for rows.Next() {
+			var (
+				cid     int
+				name    string
+				colType string
+				notNull int
+				dflt    sql.NullString
+				pk      int
+			)
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+				return fmt.Errorf("inspect %s columns: %w", table, err)
+			}
+			if name == column {
+				found = true
+				return nil
+			}
+		}
+		if err := rows.Err(); err != nil {
 			return fmt.Errorf("inspect %s columns: %w", table, err)
 		}
-		if name == column {
+		return nil
+	})
+	return found, err
+}
+
+func (s *Store) ensureColumn(ctx context.Context, table, column, columnDef string) error {
+	exists, err := s.hasColumn(ctx, table, column)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+
+	alterErr := retrySQLiteBusy(ctx, 5*time.Second, func(callCtx context.Context) error {
+		_, err := s.DB.ExecContext(callCtx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, columnDef))
+		return err
+	})
+	if alterErr == nil {
+		return nil
+	}
+
+	// Another concurrent opener may have added the column between hasColumn and ALTER TABLE.
+	if strings.Contains(strings.ToLower(alterErr.Error()), "duplicate column name") {
+		exists, recheckErr := s.hasColumn(ctx, table, column)
+		if recheckErr == nil && exists {
 			return nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("inspect %s columns: %w", table, err)
-	}
 
-	if _, err := s.DB.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, columnDef)); err != nil {
-		return fmt.Errorf("add %s.%s column: %w", table, column, err)
-	}
-
-	return nil
+	return fmt.Errorf("add %s.%s column: %w", table, column, alterErr)
 }
