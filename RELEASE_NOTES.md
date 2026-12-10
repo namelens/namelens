@@ -3,6 +3,41 @@
 This file keeps notes for the latest three releases in reverse chronological
 order.
 
+## v0.2.7 (2026-12-10)
+
+Release provenance & staged publishing conformance, private server hardening,
+live inference circuit breaker, credential-free deployment recipes, and
+read-only MCP Streamable HTTP support across PRs #15–#18.
+
+Highlights:
+
+- **Committed release identity & read-only CI / staged publishing** (#15, #16):
+  first release published under the PDR-0008 / PDR-0010 provenance workflow with
+  committed OpenPGP + minisign keys, Decernor anchors, read-only release CI,
+  dual-signed manifests, and GitHub Immutable Releases
+- **Server auth, timeout, and live inference circuit breaker** (#17): added
+  `Authorization: Bearer` support alongside `X-API-Key`, fail-closed
+  non-loopback bind policy (`--allow-unauthenticated` opt-in), `240s` default
+  `WriteTimeout`, `NAMELENS_DISABLE_INFERENCE` startup kill switch, and live
+  rate-limited `GET`/`POST /admin/inference` endpoints
+- **Credential-free `deploy/` N-recipes layout** (#17): shared Debian/glibc
+  `deploy/Dockerfile`, recursive `.dockerignore`, `.env.example`, and initial
+  `deploy/recipes/fly-tailscale/` private tailnet-only recipe
+- **Read-only MCP Streamable HTTP (`/mcp`)** (#18): stateless JSON-RPC 2.0
+  endpoint sharing `/v1/*` auth and circuit-breaker enforcement, exposing
+  `check_name`, `compare_names`, `list_profiles`, and `get_status`
+
+### Upgrade notes
+
+No breaking CLI configuration changes. Non-loopback `namelens serve` binds now
+fail closed unless `NAMELENS_CONTROL_PLANE_API_KEY` is set or
+`--allow-unauthenticated` / `NAMELENS_ALLOW_UNAUTHENTICATED=1` is passed
+explicitly.
+
+See [v0.2.7 full release notes](docs/releases/v0.2.7.md) for details.
+
+---
+
 ## v0.2.6 (2026-12-09)
 
 Toolchain & dependency catch-up, pure-Go SQLite migration, checker honesty

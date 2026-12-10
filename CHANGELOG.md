@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this project adheres to Semantic
 Versioning.
 
+## [0.2.7] - 2026-12-10
+
+Release provenance & staged publishing conformance, private server hardening,
+live inference circuit breaker, credential-free deployment recipes, and
+read-only MCP Streamable HTTP support across PRs #15–#18.
+
+### Added
+
+- **Committed release signing identity & anchor verification** (#15): committed
+  OpenPGP (`docs/security/release-signing-keys.asc`) and Ed25519 minisign
+  (`docs/security/namelens-minisign.pub`) public keys alongside Decernor anchor
+  files (`keys/expected-fingerprints.{txt,ndjson}`), `config/release/*` policy
+  pins, SHA-pinned GitHub Actions, explicit `NAMELENS_NAMELENS_RELEASE_TAG`
+  version guards, and declared-only release asset checksums
+- **Read-only release CI & staged pre-publish ceremony** (#16): switched
+  `.github/workflows/release.yml` to read-only `contents: read` with
+  attempt-qualified build artifacts (`-a<attempt>`) and added maintainer-side
+  staged verification, dual OpenPGP + minisign signing, pinned draft/asset
+  upload, pre-publish verification, and immutable release publishing scripts
+  (`scripts/release-*.sh`, `RELEASE_CHECKLIST.md`,
+  `docs/security/decisions/PDR-0008-PDR-0010-release-conformance.md`)
+- **Bearer auth & fail-closed non-loopback policy** (#17): control-plane
+  middleware now accepts `Authorization: Bearer <token>` alongside `X-API-Key`
+  (rejecting malformed `Authorization` headers and conflicting credentials);
+  `namelens serve` refuses non-loopback binds without an API key unless
+  `--allow-unauthenticated` / `NAMELENS_ALLOW_UNAUTHENTICATED=1` is explicitly
+  configured
+- **Live inference circuit breaker & startup kill switch** (#17): added
+  `NAMELENS_DISABLE_INFERENCE` startup kill switch and bearer-authenticated,
+  rate-limited `GET`/`POST /admin/inference` endpoints (behind
+  `NAMELENS_ADMIN_TOKEN`) wired directly into `/v1/check`, `/v1/compare`, and
+  `/mcp`
+- **Credential-free `deploy/` N-recipes layout** (#17): added shared multi-stage
+  `deploy/Dockerfile` (bundling `libsysprims_ffi.so`, non-root `runtime` default
+  target, and `fly-tailscale` target), recursive `.dockerignore`,
+  `deploy/.env.example`, and initial `deploy/recipes/fly-tailscale/` private
+  tailnet-only recipe
+- **Read-only MCP Streamable HTTP endpoint (`/mcp`)** (#18): added stateless
+  JSON-RPC 2.0 `POST /mcp` handler (`initialize`, `notifications/initialized`,
+  `ping`, `tools/list`, `tools/call`, and batch requests) exposing four
+  read-only tools (`check_name`, `compare_names`, `list_profiles`, `get_status`)
+  behind the shared `/v1/*` `AuthMiddleware` and live inference circuit breaker,
+  with MCP `2025-03-26` `Origin` and `application/json` `Content-Type`
+  enforcement
+
+### Changed
+
+- **Server HTTP `WriteTimeout`** (#17): raised default `WriteTimeout` from `30s`
+  to `240s`, configurable via `NAMELENS_SERVER_WRITE_TIMEOUT`
+
 ## [0.2.6] - 2026-12-09
 
 Toolchain & dependency catch-up, pure-Go SQLite migration, checker honesty
