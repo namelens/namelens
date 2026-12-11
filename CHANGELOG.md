@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this project adheres to Semantic
 Versioning.
 
-## [0.2.7] - 2026-12-10
+## [0.2.7] - 2026-12-11
 
 Release provenance & staged publishing conformance, private server hardening,
 live inference circuit breaker, credential-free deployment recipes, and
@@ -52,6 +52,9 @@ read-only MCP Streamable HTTP support across PRs #15–#18.
 
 ### Changed
 
+- **Go toolchain security patch** (#20): bumped `go.mod` and `deploy/Dockerfile`
+  to Go `1.27.5`, clearing `GO-2026-7038`, `GO-2026-7039`, `GO-2026-7049`,
+  `GO-2026-7051`, and `GO-2026-7052`
 - **Server HTTP `WriteTimeout`** (#17): raised default `WriteTimeout` from `30s`
   to `240s`, configurable via `NAMELENS_SERVER_WRITE_TIMEOUT`
 
