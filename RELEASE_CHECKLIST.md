@@ -57,9 +57,12 @@ Standard checklist for NameLens releases to ensure consistency and quality.
 ### Tagging
 
 - [ ] Create GPG-signed annotated git tag using the estate infosec signing
-      subkey:
+      subkey and pinned tagger identity (`config/release/tagger-identity.txt`):
   ```bash
-  GNUPGHOME="$NAMELENS_NAMELENS_GPG_HOMEDIR" git tag -s -u "$NAMELENS_NAMELENS_PGP_KEY_ID" vX.Y.Z -m "Release vX.Y.Z"
+  GIT_COMMITTER_NAME="3 Leaps Infosec Team" \
+  GIT_COMMITTER_EMAIL="infosec@3leaps.net" \
+  GNUPGHOME="$NAMELENS_NAMELENS_GPG_HOMEDIR" \
+    git tag -s -u "$NAMELENS_NAMELENS_PGP_KEY_ID" vX.Y.Z -m "Release vX.Y.Z"
   ```
 - [ ] Push commits: `git push origin main`
 - [ ] Push tag: `GOFLAGS="-tags=sysprims_shared" git push origin vX.Y.Z`

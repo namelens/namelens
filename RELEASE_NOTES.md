@@ -3,7 +3,7 @@
 This file keeps notes for the latest three releases in reverse chronological
 order.
 
-## v0.2.7 (2026-12-10)
+## v0.2.7 (2026-12-11)
 
 Release provenance & staged publishing conformance, private server hardening,
 live inference circuit breaker, credential-free deployment recipes, and
@@ -26,6 +26,9 @@ Highlights:
 - **Read-only MCP Streamable HTTP (`/mcp`)** (#18): stateless JSON-RPC 2.0
   endpoint sharing `/v1/*` auth and circuit-breaker enforcement, exposing
   `check_name`, `compare_names`, `list_profiles`, and `get_status`
+- **Go 1.27.5 security patch** (#20): bumps minimum toolchain to Go `1.27.5`,
+  clearing `GO-2026-7038`, `GO-2026-7039`, `GO-2026-7049`, `GO-2026-7051`, and
+  `GO-2026-7052`
 
 ### Upgrade notes
 

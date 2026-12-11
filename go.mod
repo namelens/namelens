@@ -1,6 +1,6 @@
 module github.com/namelens/namelens
 
-go 1.26.11
+go 1.27.5
 
 require (
 	github.com/3leaps/docprims/bindings/go/docprims v0.1.4

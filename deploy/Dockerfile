@@ -4,7 +4,7 @@
 #   - runtime (default): lean non-root namelens server image
 #   - fly-tailscale:     extends runtime-base with tailscale/tailscaled for private tailnet-only Fly.io hosting
 
-FROM golang:1.26.11-bookworm AS builder
+FROM golang:1.27.5-bookworm AS builder
 
 WORKDIR /src
 
