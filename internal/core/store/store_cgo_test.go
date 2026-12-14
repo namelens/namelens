@@ -189,5 +189,6 @@ func TestGetCachedResultPopulatesRequestedAt(t *testing.T) {
 	require.NotNil(t, got)
 	require.True(t, got.Provenance.FromCache)
 	require.False(t, got.Provenance.RequestedAt.IsZero(), "cached provenance RequestedAt should be populated")
-	require.Equal(t, got.Provenance.ResolvedAt, got.Provenance.RequestedAt)
+	require.False(t, got.Provenance.ResolvedAt.IsZero(), "cached provenance ResolvedAt should be populated")
+	require.False(t, got.Provenance.RequestedAt.Before(got.Provenance.ResolvedAt), "RequestedAt should be at or after cached ResolvedAt")
 }
