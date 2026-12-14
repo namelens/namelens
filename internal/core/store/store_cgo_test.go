@@ -175,8 +175,8 @@ func TestGetCachedResultPopulatesRequestedAt(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	require.NoError(t, s.Migrate(ctx))
 
-	err = s.SetCachedResult(ctx, "termprims", &core.CheckResult{
-		Name:       "termprims",
+	err = s.SetCachedResult(ctx, "example-crate", &core.CheckResult{
+		Name:       "example-crate",
 		CheckType:  core.CheckTypeCargo,
 		Available:  core.AvailabilityAvailable,
 		StatusCode: 404,
@@ -184,7 +184,7 @@ func TestGetCachedResultPopulatesRequestedAt(t *testing.T) {
 	}, 5*time.Minute)
 	require.NoError(t, err)
 
-	got, err := s.GetCachedResult(ctx, "termprims", core.CheckTypeCargo, "")
+	got, err := s.GetCachedResult(ctx, "example-crate", core.CheckTypeCargo, "")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.True(t, got.Provenance.FromCache)

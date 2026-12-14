@@ -39,7 +39,7 @@ func TestStandaloneBinaryVersionAndCommandsWorkOutsideRepo(t *testing.T) {
 	ldflags := fmt.Sprintf("-X main.version=%s -X main.commit=integration-test -X main.buildDate=integration-test", expectedVersion)
 	build := exec.Command("go", "build", "-ldflags", ldflags, "-o", binaryPath, "./cmd/namelens")
 	build.Dir = repoRoot
-	build.Env = os.Environ()
+	build.Env = append(os.Environ(), "CGO_ENABLED=1", "GOFLAGS=")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, string(out))
 	}
