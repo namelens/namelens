@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this project adheres to Semantic
 Versioning.
 
+## [0.2.8] - 2026-12-14
+
+Standalone release binary linkage fix and CLI output/flag ergonomics polish from
+PR #21.
+
+### Fixed
+
+- **Standalone release binaries (`sysprims` static linkage)** (#21): dropped
+  `-tags sysprims_shared` across `Makefile`, CI,
+  `.github/workflows/release.yml`, `deploy/Dockerfile`, and
+  `test/integration/standalone_binary_test.go` so downloaded Linux and macOS
+  release binaries (including `sfetch --install`) run without requiring a
+  separate `libsysprims_ffi` shared library. Linux binaries still require glibc;
+  published macOS binaries target Apple Silicon only
+- **Release and integration linkage checks** (#21): reject dynamic
+  `sysprims`/`docprims` dependencies and embedded runtime search paths; also
+  reject missing libraries on Linux and selected non-system paths on macOS.
+  Release `version` smoke-check failures now stop the build
+- **`namelens review` missing phonetics & suitability output** (#21): fixed
+  variable shadowing in `internal/cmd/review.go` that dropped `name-phonetics`
+  and `name-suitability` results from markdown and table output
+- **`brand-proposal` prompt summary placeholder** (#21): clarified the `summary`
+  field instruction in `internal/ailink/prompt/prompts/brand-proposal.md`
+- **`namelens check --profile` explicit flag overrides** (#21): explicit
+  `--tlds`, `--registries`, and `--handles` flags now override the selected
+  profile's corresponding target list instead of being silently ignored
+- **`namelens check` table trailing newline** (#21): ensured table output ends
+  with a newline so subsequent log output does not attach to the table border
+- **Cache-hit provenance timestamp** (#21): `Store.GetCachedResult` now
+  populates `Provenance.RequestedAt` with the current request time while
+  preserving the cached observation timestamp in `Provenance.ResolvedAt`
+
 ## [0.2.7] - 2026-12-11
 
 Release provenance & staged publishing conformance, private server hardening,
