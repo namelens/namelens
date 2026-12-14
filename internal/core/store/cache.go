@@ -70,6 +70,7 @@ func (s *Store) GetCachedResult(ctx context.Context, name string, checkType core
 		Message:    message.String,
 		ExtraData:  extra,
 		Provenance: core.Provenance{
+			RequestedAt:    checked,
 			ResolvedAt:     checked,
 			FromCache:      true,
 			CacheExpiresAt: &expires,

@@ -46,7 +46,7 @@ Respond EXCLUSIVELY in this JSON structure (no markdown, no extra text):
 
 ```json
 {
-  "summary": "Executive summary: Is this name recommended for this product?",
+  "summary": "<1-2 sentence executive summary stating whether this name is recommended and why>",
   "likely_available": true,
   "risk_level": "low|medium|high|critical",
   "brand_assessment": {

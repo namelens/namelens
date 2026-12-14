@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage Debian/glibc image for namelens (CGO + -tags sysprims_shared).
+# Multi-stage Debian/glibc image for namelens (CGO with static sysprims/docprims FFI).
 # Targets:
 #   - runtime (default): lean non-root namelens server image
 #   - fly-tailscale:     extends runtime-base with tailscale/tailscaled for private tailnet-only Fly.io hosting
@@ -19,16 +19,13 @@ ARG BUILD_DATE=unknown
 
 RUN set -eu; \
     mkdir -p /out; \
-    CGO_ENABLED=1 go build -tags sysprims_shared \
+    CGO_ENABLED=1 go build \
         -ldflags="-X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE} -s -w" \
         -trimpath \
         -o /out/namelens \
-        ./cmd/namelens; \
-    SYSPRIMS_DIR="$(go list -m -f '{{.Dir}}' github.com/3leaps/sysprims/bindings/go/sysprims)"; \
-    ARCH="$(go env GOARCH)"; \
-    cp "${SYSPRIMS_DIR}/lib-shared/linux-${ARCH}/libsysprims_ffi.so" /out/libsysprims_ffi.so
+        ./cmd/namelens
 
-# ── Shared runtime base (binary + libsysprims_ffi.so + non-root user) ────────
+# ── Shared runtime base (standalone binary + non-root user) ──────────────────
 FROM debian:bookworm-slim AS runtime-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -40,8 +37,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R namelens:namelens /data /home/namelens
 
 COPY --from=builder /out/namelens /usr/local/bin/namelens
-COPY --from=builder /out/libsysprims_ffi.so /usr/local/lib/libsysprims_ffi.so
-RUN ldconfig
 
 ENV XDG_DATA_HOME=/data \
     XDG_CONFIG_HOME=/home/namelens/.config \

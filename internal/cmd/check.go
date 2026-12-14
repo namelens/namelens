@@ -194,6 +194,17 @@ func runCheck(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(profileName) != "" {
+		profile = applyProfileTargetOverrides(
+			profile,
+			tlds,
+			registries,
+			handles,
+			cmd.Flags().Changed("tlds"),
+			cmd.Flags().Changed("registries"),
+			cmd.Flags().Changed("handles"),
+		)
+	}
 	if len(profile.TLDs) == 0 && len(profile.Registries) == 0 && len(profile.Handles) == 0 {
 		return errors.New("at least one check target is required")
 	}
@@ -478,6 +489,9 @@ enqueue:
 			return err
 		}
 		if strings.TrimSpace(rendered) != "" {
+			if !strings.HasSuffix(rendered, "\n") {
+				rendered += "\n"
+			}
 			if _, err := fmt.Fprint(sink.writer, rendered); err != nil {
 				_ = sink.close()
 				return err
@@ -1217,6 +1231,19 @@ func resolveProfile(ctx context.Context, store interface {
 	}
 
 	return core.Profile{}, fmt.Errorf("profile %q not found", name)
+}
+
+func applyProfileTargetOverrides(profile core.Profile, tlds, registries, handles []string, tldsChanged, registriesChanged, handlesChanged bool) core.Profile {
+	if tldsChanged {
+		profile.TLDs = normalizeTLDs(tlds)
+	}
+	if registriesChanged {
+		profile.Registries = normalizeList(registries)
+	}
+	if handlesChanged {
+		profile.Handles = normalizeList(handles)
+	}
+	return profile
 }
 
 func normalizeList(values []string) []string {

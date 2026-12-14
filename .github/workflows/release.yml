@@ -121,12 +121,17 @@ jobs:
 
           mkdir -p dist
           CGO_ENABLED=1 GOOS=linux GOARCH=${{ matrix.arch }} \
-            go build -tags sysprims_shared -ldflags="${LDFLAGS}" -trimpath \
+            go build -ldflags="${LDFLAGS}" -trimpath \
             -o "dist/${BINARY_NAME}-linux-${{ matrix.arch }}" \
             "./cmd/${BINARY_NAME}"
 
           file "dist/${BINARY_NAME}-linux-${{ matrix.arch }}"
-          "dist/${BINARY_NAME}-linux-${{ matrix.arch }}" version || true
+          ldd "dist/${BINARY_NAME}-linux-${{ matrix.arch }}"
+          if ldd "dist/${BINARY_NAME}-linux-${{ matrix.arch }}" | grep -Ei "sysprims|docprims|not found"; then
+            echo "::error::release binary must not dynamically link sysprims/docprims or have missing shared libs"
+            exit 1
+          fi
+          "dist/${BINARY_NAME}-linux-${{ matrix.arch }}" version
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
@@ -175,12 +180,17 @@ jobs:
 
           mkdir -p dist
           CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
-            go build -tags sysprims_shared -ldflags="${LDFLAGS}" -trimpath \
+            go build -ldflags="${LDFLAGS}" -trimpath \
             -o "dist/${BINARY_NAME}-darwin-arm64" \
             "./cmd/${BINARY_NAME}"
 
           file "dist/${BINARY_NAME}-darwin-arm64"
-          "dist/${BINARY_NAME}-darwin-arm64" version || true
+          otool -L "dist/${BINARY_NAME}-darwin-arm64"
+          if otool -L "dist/${BINARY_NAME}-darwin-arm64" | grep -Ei "sysprims|docprims|@rpath"; then
+            echo "::error::release binary must not dynamically link sysprims/docprims or @rpath libraries"
+            exit 1
+          fi
+          "dist/${BINARY_NAME}-darwin-arm64" version
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:

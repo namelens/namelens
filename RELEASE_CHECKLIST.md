@@ -65,7 +65,7 @@ Standard checklist for NameLens releases to ensure consistency and quality.
     git tag -s -u "$NAMELENS_NAMELENS_PGP_KEY_ID" vX.Y.Z -m "Release vX.Y.Z"
   ```
 - [ ] Push commits: `git push origin main`
-- [ ] Push tag: `GOFLAGS="-tags=sysprims_shared" git push origin vX.Y.Z`
+- [ ] Push tag: `git push origin vX.Y.Z`
 
 ### CI Build (Read-Only, Automatic)
 
@@ -146,8 +146,9 @@ export NAMELENS_NAMELENS_PREPUBLISH_RECORD=/path/to/evidence/v<version>.prepubli
 
 ## Supported Platforms
 
-NameLens builds with `-tags sysprims_shared` (CGO) for the declared release
-targets in `config/release/release-assets.json`:
+NameLens builds standalone CGO binaries (with `sysprims` and `docprims` linked
+statically) for the declared release targets in
+`config/release/release-assets.json`:
 
 | OS    | Architecture | Binary Name             | Notes          |
 | ----- | ------------ | ----------------------- | -------------- |
@@ -185,7 +186,7 @@ base images.
 
 If builds fail with CGO errors:
 
-1. Ensure `CGO_ENABLED=1` and `-tags sysprims_shared` are set
+1. Ensure `CGO_ENABLED=1` is set
 2. Verify C compiler is available (gcc/clang)
 
 ### Version Mismatch

@@ -429,12 +429,14 @@ func runReview(cmd *cobra.Command, args []string) error {
 				}
 				analyses[slug] = a
 			case "name-phonetics":
+				var raw json.RawMessage
 				vars := reviewPhoneticsVariables(name, locales, keyboards)
-				phoneticsResult, phoneticsError, raw := runReviewGenerate(ctx, cfg, store, slug, name, depth, "", vars, timeoutSec, !noCache)
+				phoneticsResult, phoneticsError, raw = runReviewGenerate(ctx, cfg, store, slug, name, depth, "", vars, timeoutSec, !noCache)
 				analyses[slug] = analysisFromGenerate(phoneticsResult, phoneticsError, raw, rawMode)
 			case "name-suitability":
+				var raw json.RawMessage
 				vars := map[string]string{"name": name}
-				suitabilityRaw, suitabilityErr, raw := runReviewGenerate(ctx, cfg, store, slug, name, depth, "", vars, timeoutSec, !noCache)
+				suitabilityRaw, suitabilityErr, raw = runReviewGenerate(ctx, cfg, store, slug, name, depth, "", vars, timeoutSec, !noCache)
 				analyses[slug] = analysisFromGenerate(suitabilityRaw, suitabilityErr, raw, rawMode)
 			default:
 				vars := reviewAnalysisVariables(slug, name, brandContext)

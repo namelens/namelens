@@ -37,11 +37,33 @@ func TestStandaloneBinaryVersionAndCommandsWorkOutsideRepo(t *testing.T) {
 	binaryPath := filepath.Join(buildDir, "namelens")
 
 	ldflags := fmt.Sprintf("-X main.version=%s -X main.commit=integration-test -X main.buildDate=integration-test", expectedVersion)
-	build := exec.Command("go", "build", "-tags", "sysprims_shared", "-ldflags", ldflags, "-o", binaryPath, "./cmd/namelens")
+	build := exec.Command("go", "build", "-ldflags", ldflags, "-o", binaryPath, "./cmd/namelens")
 	build.Dir = repoRoot
 	build.Env = os.Environ()
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, string(out))
+	}
+
+	// Verify standalone binary has no dynamic dependency on libsysprims_ffi.
+	switch runtime.GOOS {
+	case "darwin":
+		out, err := exec.Command("otool", "-L", binaryPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("otool -L failed: %v\n%s", err, string(out))
+		}
+		s := string(out)
+		if strings.Contains(strings.ToLower(s), "sysprims") || strings.Contains(strings.ToLower(s), "docprims") || strings.Contains(s, "@rpath") {
+			t.Fatalf("standalone binary must not dynamically link sysprims/docprims or @rpath libs:\n%s", s)
+		}
+	case "linux":
+		out, err := exec.Command("ldd", binaryPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ldd failed: %v\n%s", err, string(out))
+		}
+		s := string(out)
+		if strings.Contains(strings.ToLower(s), "sysprims") || strings.Contains(strings.ToLower(s), "docprims") || strings.Contains(strings.ToLower(s), "not found") {
+			t.Fatalf("standalone binary must not dynamically link sysprims/docprims or have missing libs:\n%s", s)
+		}
 	}
 
 	outside := t.TempDir()

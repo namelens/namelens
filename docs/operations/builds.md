@@ -10,35 +10,22 @@ and a glibc-based runtime on Linux.
 - **glibc required**: Linux builds must run on glibc-based images/distros.
 - **Unsupported**: Alpine/musl.
 
-## Go Build Tags (Important)
+## Go Build Notes
 
-NameLens uses `sysprims` via CGO. Builds and tests should use the shared-library
-mode for `sysprims`.
+NameLens uses `sysprims` and `docprims` via CGO, linking their bundled static
+FFI archives by default so release binaries are standalone (no external
+`libsysprims_ffi` shared library required at runtime).
 
-- **Use the Make targets**: `make test`, `make check`, `make build` (these set
-  the correct tags).
-- **If running Go directly**, include: `-tags sysprims_shared`
-
-Examples:
+- **Use the Make targets**: `make test`, `make check`, `make build`.
+- **If running Go directly**, ensure `CGO_ENABLED=1` is set:
 
 ```bash
 # Run full test suite
-go test -tags sysprims_shared ./...
+go test ./...
 
 # Build the CLI
-CGO_ENABLED=1 go build -tags sysprims_shared -o bin/namelens ./cmd/namelens
+CGO_ENABLED=1 go build -o bin/namelens ./cmd/namelens
 ```
-
-If you run `go test` or `go build` without `-tags sysprims_shared`, the build
-links the static `sysprims` Rust archive, which can fail on newer Go toolchains
-(Go 1.26.11+) due to strict cgo LTO section checks. Always pass
-`-tags sysprims_shared` (or use the Makefile targets).
-
-### IDE/Test Runner Note
-
-Some IDEs run `go test` without project-specific tags. Ensure your editor/test
-runner includes `sysprims_shared` (or set `GOFLAGS="-tags=sysprims_shared"` in
-your shell when debugging locally).
 
 ## Recommended Images
 

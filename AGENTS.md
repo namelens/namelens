@@ -43,8 +43,8 @@ and observability.
 | Lint           | `make lint`      |
 | PR-final gate  | `make pr-final`  |
 
-Note: Prefer `make test`/`make check` over raw `go test`; the Make targets set
-required build tags (e.g. `sysprims_shared`) to avoid CGO/Rust linker conflicts.
+Note: Prefer `make test`/`make check` over raw `go test`; CGO (`CGO_ENABLED=1`)
+is required for `sysprims` and `docprims` (linked statically by default).
 
 **Before pushing PR updates, run `make pr-final`.** Same shape as `make prepush`
 but with `--fail-on medium` so anything CI would block on surfaces locally

@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/namelens/namelens/internal/config"
+	"github.com/namelens/namelens/internal/core"
 	"github.com/stretchr/testify/require"
 )
 
@@ -164,4 +166,28 @@ func TestConcurrentLegacyMigrateAddsMessageColumn(t *testing.T) {
 	exists, err := verify.hasColumn(ctx, "check_cache", "message")
 	require.NoError(t, err)
 	require.True(t, exists)
+}
+
+func TestGetCachedResultPopulatesRequestedAt(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, config.StoreConfig{Driver: "sqlite", Path: ":memory:"})
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+	require.NoError(t, s.Migrate(ctx))
+
+	err = s.SetCachedResult(ctx, "termprims", &core.CheckResult{
+		Name:       "termprims",
+		CheckType:  core.CheckTypeCargo,
+		Available:  core.AvailabilityAvailable,
+		StatusCode: 404,
+		Message:    "crate not found",
+	}, 5*time.Minute)
+	require.NoError(t, err)
+
+	got, err := s.GetCachedResult(ctx, "termprims", core.CheckTypeCargo, "")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.True(t, got.Provenance.FromCache)
+	require.False(t, got.Provenance.RequestedAt.IsZero(), "cached provenance RequestedAt should be populated")
+	require.Equal(t, got.Provenance.ResolvedAt, got.Provenance.RequestedAt)
 }

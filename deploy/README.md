@@ -5,9 +5,9 @@ running `namelens serve` as a private or internal hosted service.
 
 ## Layout
 
-- [`Dockerfile`](Dockerfile) — shared multi-stage Debian/glibc image
-  (`-tags sysprims_shared`, non-root user, `/data` persistent cache volume,
-  `/health/ready` healthcheck).
+- [`Dockerfile`](Dockerfile) — shared multi-stage Debian/glibc image (standalone
+  CGO binary, non-root user, `/data` persistent cache volume, `/health/ready`
+  healthcheck).
 - [`.env.example`](.env.example) — complete runtime environment contract
   (variable names and descriptions only; never commit values).
 - [`recipes/`](recipes/) — platform-specific deployment recipes sharing the same
