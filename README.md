@@ -257,7 +257,7 @@ make clean         # Clean artifacts
 ```
 
 Note: The local store uses pure-Go SQLite (`modernc.org/sqlite`). Process
-discovery via `sysprims` uses CGO (`-tags sysprims_shared`); see
+discovery via `sysprims` uses CGO (statically linked); see
 `docs/operations/builds.md`.
 
 ## Architecture

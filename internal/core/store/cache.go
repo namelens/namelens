@@ -60,6 +60,7 @@ func (s *Store) GetCachedResult(ctx context.Context, name string, checkType core
 
 	checked := time.Unix(checkedAt, 0).UTC()
 	expires := time.Unix(expiresAt, 0).UTC()
+	requestedAt := time.Now().UTC()
 
 	result := &core.CheckResult{
 		Name:       keyName,
@@ -70,6 +71,7 @@ func (s *Store) GetCachedResult(ctx context.Context, name string, checkType core
 		Message:    message.String,
 		ExtraData:  extra,
 		Provenance: core.Provenance{
+			RequestedAt:    requestedAt,
 			ResolvedAt:     checked,
 			FromCache:      true,
 			CacheExpiresAt: &expires,

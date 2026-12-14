@@ -121,12 +121,27 @@ jobs:
 
           mkdir -p dist
           CGO_ENABLED=1 GOOS=linux GOARCH=${{ matrix.arch }} \
-            go build -tags sysprims_shared -ldflags="${LDFLAGS}" -trimpath \
+            go build -ldflags="${LDFLAGS}" -trimpath \
             -o "dist/${BINARY_NAME}-linux-${{ matrix.arch }}" \
             "./cmd/${BINARY_NAME}"
 
           file "dist/${BINARY_NAME}-linux-${{ matrix.arch }}"
-          "dist/${BINARY_NAME}-linux-${{ matrix.arch }}" version || true
+          ldd_out="$(ldd "dist/${BINARY_NAME}-linux-${{ matrix.arch }}")"
+          printf '%s\n' "$ldd_out"
+          rc=0
+          grep -Ei "sysprims|docprims|not found" <<<"$ldd_out" || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::release binary failed linkage check (rc=$rc): must not dynamically link sysprims/docprims or have missing shared libs"
+            exit 1
+          fi
+          readelf_out="$(readelf -d "dist/${BINARY_NAME}-linux-${{ matrix.arch }}")"
+          rc=0
+          grep -E '\((RPATH|RUNPATH)\)' <<<"$readelf_out" || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::release binary failed RPATH/RUNPATH check (rc=$rc): must not embed DT_RPATH or DT_RUNPATH"
+            exit 1
+          fi
+          "dist/${BINARY_NAME}-linux-${{ matrix.arch }}" version
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
@@ -175,12 +190,27 @@ jobs:
 
           mkdir -p dist
           CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
-            go build -tags sysprims_shared -ldflags="${LDFLAGS}" -trimpath \
+            go build -ldflags="${LDFLAGS}" -trimpath \
             -o "dist/${BINARY_NAME}-darwin-arm64" \
             "./cmd/${BINARY_NAME}"
 
           file "dist/${BINARY_NAME}-darwin-arm64"
-          "dist/${BINARY_NAME}-darwin-arm64" version || true
+          otool_out="$(otool -L "dist/${BINARY_NAME}-darwin-arm64")"
+          printf '%s\n' "$otool_out"
+          rc=0
+          grep -Ei "sysprims|docprims|@rpath|@loader_path|@executable_path|/opt/homebrew|/usr/local/lib" <<<"$otool_out" || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::release binary failed linkage check (rc=$rc): must only dynamically link Apple system libraries"
+            exit 1
+          fi
+          otool_l_out="$(otool -l "dist/${BINARY_NAME}-darwin-arm64")"
+          rc=0
+          grep -E 'cmd LC_RPATH' <<<"$otool_l_out" || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::release binary failed LC_RPATH check (rc=$rc): must not embed LC_RPATH"
+            exit 1
+          fi
+          "dist/${BINARY_NAME}-darwin-arm64" version
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:

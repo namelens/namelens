@@ -37,11 +37,54 @@ func TestStandaloneBinaryVersionAndCommandsWorkOutsideRepo(t *testing.T) {
 	binaryPath := filepath.Join(buildDir, "namelens")
 
 	ldflags := fmt.Sprintf("-X main.version=%s -X main.commit=integration-test -X main.buildDate=integration-test", expectedVersion)
-	build := exec.Command("go", "build", "-tags", "sysprims_shared", "-ldflags", ldflags, "-o", binaryPath, "./cmd/namelens")
+	build := exec.Command("go", "build", "-ldflags", ldflags, "-o", binaryPath, "./cmd/namelens")
 	build.Dir = repoRoot
-	build.Env = os.Environ()
+	build.Env = append(os.Environ(), "CGO_ENABLED=1", "GOENV=off", "GOFLAGS=")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, string(out))
+	}
+
+	// Verify standalone binary has no dynamic dependency on FFI libs or embedded RPATHs.
+	switch runtime.GOOS {
+	case "darwin":
+		out, err := exec.Command("otool", "-L", binaryPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("otool -L failed: %v\n%s", err, string(out))
+		}
+		s := string(out)
+		lower := strings.ToLower(s)
+		for _, forbidden := range []string{"sysprims", "docprims", "@rpath", "@loader_path", "@executable_path", "/opt/homebrew", "/usr/local/lib"} {
+			if strings.Contains(lower, forbidden) {
+				t.Fatalf("standalone binary must not dynamically link %q:\n%s", forbidden, s)
+			}
+		}
+		loadCmds, err := exec.Command("otool", "-l", binaryPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("otool -l failed: %v\n%s", err, string(loadCmds))
+		}
+		if strings.Contains(string(loadCmds), "cmd LC_RPATH") {
+			t.Fatalf("standalone binary must not embed LC_RPATH:\n%s", string(loadCmds))
+		}
+	case "linux":
+		out, err := exec.Command("ldd", binaryPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ldd failed: %v\n%s", err, string(out))
+		}
+		s := string(out)
+		lower := strings.ToLower(s)
+		for _, forbidden := range []string{"sysprims", "docprims", "not found"} {
+			if strings.Contains(lower, forbidden) {
+				t.Fatalf("standalone binary must not dynamically link %q:\n%s", forbidden, s)
+			}
+		}
+		dyn, err := exec.Command("readelf", "-d", binaryPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("readelf -d failed: %v\n%s", err, string(dyn))
+		}
+		dynStr := string(dyn)
+		if strings.Contains(dynStr, "(RPATH)") || strings.Contains(dynStr, "(RUNPATH)") {
+			t.Fatalf("standalone binary must not embed DT_RPATH/DT_RUNPATH:\n%s", dynStr)
+		}
 	}
 
 	outside := t.TempDir()

@@ -135,7 +135,7 @@ lint: ## Run linters (goneat: golangci-lint, yamllint, actionlint, checkmake)
 		echo "[!!] goneat not found (run 'make bootstrap')"; \
 		exit 1; \
 	fi
-	@GOFLAGS="-tags=sysprims_shared" goneat assess --categories lint --check --fail-on high --format concise
+	@goneat assess --categories lint --check --fail-on high --format concise
 	@echo "Lint complete"
 
 check-prompts: ## Validate AILink prompt formatting and structure
@@ -150,29 +150,29 @@ check-prompts: ## Validate AILink prompt formatting and structure
 
 test: ## Run tests
 	@echo "Running tests..."
-	@$(GOTEST) -tags sysprims_shared ./... -v
+	@$(GOTEST) ./... -v
 	@echo "Tests complete"
 
 test-standalone-binary: ## Run standalone binary integration test
 	@echo "Running standalone binary integration test..."
-	@$(GOTEST) -tags sysprims_shared ./test/integration -run TestStandaloneBinaryVersionAndCommandsWorkOutsideRepo -v
+	@$(GOTEST) ./test/integration -run TestStandaloneBinaryVersionAndCommandsWorkOutsideRepo -v
 	@echo "Standalone binary integration test complete"
 
 build: ## Build binary
 	@echo "Building $(BINARY_NAME) v$(VERSION)..."
 	@mkdir -p bin
-	@CGO_ENABLED=1 $(GOCMD) build -tags sysprims_shared -ldflags="$(LDFLAGS)" -o bin/$(BINARY_NAME)$(EXT) ./cmd/$(BINARY_NAME)
+	@CGO_ENABLED=1 $(GOCMD) build -ldflags="$(LDFLAGS)" -o bin/$(BINARY_NAME)$(EXT) ./cmd/$(BINARY_NAME)
 	@echo "Built: bin/$(BINARY_NAME)$(EXT)"
 
 build-all: ## Build for current OS (CGO required, no cross-compile)
 	@echo "Building for current OS (CGO required)..."
 	@echo "Note: Cross-compilation not supported due to CGO dependency (sysprims)"
 	@mkdir -p bin
-	@CGO_ENABLED=1 $(GOCMD) build -tags sysprims_shared -ldflags="$(LDFLAGS) -s -w" -trimpath -o bin/$(BINARY_NAME) ./cmd/$(BINARY_NAME)
+	@CGO_ENABLED=1 $(GOCMD) build -ldflags="$(LDFLAGS) -s -w" -trimpath -o bin/$(BINARY_NAME) ./cmd/$(BINARY_NAME)
 	@echo "Build complete: bin/$(BINARY_NAME)"
 
 run: ## Run server in development mode
-	@$(GOCMD) run -tags sysprims_shared ./cmd/$(BINARY_NAME) serve
+	@$(GOCMD) run ./cmd/$(BINARY_NAME) serve
 
 version: ## Print current version
 	@echo "$(VERSION)"
@@ -228,7 +228,7 @@ endif
 
 # Development helpers
 test-cov: ## Run tests with coverage
-	@$(GOTEST) -tags sysprims_shared ./... -coverprofile=coverage.out
+	@$(GOTEST) ./... -coverprofile=coverage.out
 	@$(GOCMD) tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report: coverage.html"
 
@@ -242,7 +242,7 @@ precommit: ## Pre-commit checks (format, lint, security - fail on CRITICAL)
 		echo "[!!] goneat not found (run 'make bootstrap')"; \
 		exit 1; \
 	fi
-	@goneat format; GOFLAGS="-tags=sysprims_shared" goneat assess --check --categories format,lint,security --fail-on critical --format concise
+	@goneat format; goneat assess --check --categories format,lint,security --fail-on critical --format concise
 	@echo "Pre-commit checks passed"
 
 sync-embedded-config: ## Sync embedded config/schema assets from source of truth
@@ -276,7 +276,7 @@ prepush: verify-embedded-config test-standalone-binary ## Pre-push checks (forma
 		echo "[!!] goneat not found (run 'make bootstrap')"; \
 		exit 1; \
 	fi
-	@goneat format; GOFLAGS="-tags=sysprims_shared" goneat assess --check --categories format,lint,security --fail-on high --format concise
+	@goneat format; goneat assess --check --categories format,lint,security --fail-on high --format concise
 	@echo "Pre-push checks passed"
 
 # pr-final is the strictest local gate before pushing PR updates. Same shape
@@ -290,7 +290,7 @@ pr-final: ## Final PR gate - stricter than prepush; mirrors what CI will reject
 		echo "[!!] goneat not found (run 'make bootstrap')"; \
 		exit 1; \
 	fi
-	@goneat format; GOFLAGS="-tags=sysprims_shared" goneat assess --check --categories format,lint,security --fail-on medium --format concise
+	@goneat format; goneat assess --check --categories format,lint,security --fail-on medium --format concise
 	@$(MAKE) check
 	@echo "PR-final gate passed - safe to push"
 
@@ -420,7 +420,7 @@ release-build: release-clean ## Build release artifacts locally (for manual rele
 	@mkdir -p "$(DIST_RELEASE)"
 	@# Note: CGO required - only current platform supported
 	@local_asset="$(BINARY_NAME)-$(shell go env GOOS)-$(shell go env GOARCH)"; \
-	CGO_ENABLED=1 $(GOCMD) build -tags sysprims_shared -ldflags="$(LDFLAGS) -s -w" -trimpath \
+	CGO_ENABLED=1 $(GOCMD) build -ldflags="$(LDFLAGS) -s -w" -trimpath \
 		-o "$(DIST_RELEASE)/$$local_asset" \
 		./cmd/$(BINARY_NAME) && \
 	./scripts/generate-checksums.sh --single "$$local_asset" "$(DIST_RELEASE)" "$(BINARY_NAME)"
