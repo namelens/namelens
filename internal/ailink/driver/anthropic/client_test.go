@@ -280,6 +280,7 @@ func TestClientRejectsNonTerminalStopReasons(t *testing.T) {
 		stopReason string
 		wantErr    string
 	}{
+		{name: "empty stop_reason", stopReason: "", wantErr: "stop_reason="},
 		{name: "refusal", stopReason: "refusal", wantErr: "refused"},
 		{name: "pause_turn with valid json", stopReason: "pause_turn", wantErr: "stop_reason=pause_turn"},
 		{name: "max_tokens with valid json", stopReason: "max_tokens", wantErr: "stop_reason=max_tokens"},
@@ -306,10 +307,11 @@ func TestClientRejectsNonTerminalStopReasons(t *testing.T) {
 	}
 }
 
-func TestClientIgnoresTrailingNonJSONBracesAfterValidAnswer(t *testing.T) {
+func TestClientIgnoresTrailingProseAndQuotedJSONAfterValidAnswer(t *testing.T) {
 	for _, trailing := range []string{
 		"References use {draft} notation.",
 		"Malformed note {not: valid json}",
+		`Search hit: {"title":"Fulrun","summary":"A product"}`,
 	} {
 		resp, err := toDriverResponse(&messagesResponse{
 			StopReason: "end_turn",
@@ -321,6 +323,52 @@ func TestClientIgnoresTrailingNonJSONBracesAfterValidAnswer(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, `{"summary":"real answer","risk_level":"low"}`, resp.Content[0].Text)
 	}
+}
+
+func TestClientRejectsMalformedFinalJSONAfterEarlierValidJSON(t *testing.T) {
+	for _, malformed := range []string{
+		`{"summary":"truncated`,
+		`{"summary": broken}`,
+		"```json\n{\"summary\": broken}\n```",
+	} {
+		_, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "text", Text: `{"summary":"earlier assessment","risk_level":"low"}`},
+				{Type: "text", Text: malformed},
+			},
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "malformed JSON")
+	}
+}
+
+func TestClientRejectsWebSearchToolResultError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "msg_ws_err",
+			"type": "message",
+			"role": "assistant",
+			"stop_reason": "end_turn",
+			"content": [
+				{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "fulrun"}},
+				{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": {"type": "web_search_tool_result_error", "error_code": "too_many_requests"}},
+				{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+			]
+		}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "test-key")
+	client.HTTPClient = server.Client()
+	_, err := client.Complete(context.Background(), &driver.Request{
+		Model:            "claude-sonnet-4-6",
+		Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check fulrun"}}}},
+		SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "web_search tool failed: too_many_requests")
 }
 
 func TestBuildMessagesRequestValidation(t *testing.T) {
