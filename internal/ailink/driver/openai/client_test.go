@@ -160,6 +160,34 @@ func TestClientResponsesRejectsUnsupportedContentBlocks(t *testing.T) {
 	}
 }
 
+func TestClientResponsesOmitsJSONObjectWithWebSearch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/responses", r.URL.Path)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(body, &payload))
+		_, hasText := payload["text"]
+		require.False(t, hasText, "json_object must not be sent alongside web_search on /responses")
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_ok","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"summary\":\"ok\"}"}]}]}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "test-key")
+	client.HTTPClient = server.Client()
+	resp, err := client.Complete(context.Background(), &driver.Request{
+		Model:            "gpt-4o",
+		Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "usr"}}}},
+		SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+		ResponseFormat:   &driver.ResponseFormat{Type: "json_object"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+}
+
 func TestClientSendsRequestAndParsesResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/chat/completions", r.URL.Path)

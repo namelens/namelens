@@ -132,13 +132,17 @@ func buildResponsesRequest(req *driver.Request) (*responsesAPIRequest, error) {
 	}
 
 	if req.ResponseFormat != nil {
-		format := &responsesTextFormat{Type: req.ResponseFormat.Type}
-		if req.ResponseFormat.JSONSchema != nil {
-			format.Name = req.ResponseFormat.JSONSchema.Name
-			format.Strict = req.ResponseFormat.JSONSchema.Strict
-			format.Schema = req.ResponseFormat.JSONSchema.Schema
+		// OpenAI's Responses API forbids combining web_search with json_object mode.
+		// Only attach text.format when using json_schema or when no web_search tool is active.
+		if req.ResponseFormat.Type != "json_object" || len(payload.Tools) == 0 {
+			format := &responsesTextFormat{Type: req.ResponseFormat.Type}
+			if req.ResponseFormat.JSONSchema != nil {
+				format.Name = req.ResponseFormat.JSONSchema.Name
+				format.Strict = req.ResponseFormat.JSONSchema.Strict
+				format.Schema = req.ResponseFormat.JSONSchema.Schema
+			}
+			payload.Text = &responsesTextInput{Format: format}
 		}
-		payload.Text = &responsesTextInput{Format: format}
 	}
 
 	return payload, nil

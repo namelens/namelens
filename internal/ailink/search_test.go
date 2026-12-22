@@ -2,6 +2,7 @@ package ailink
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -91,6 +92,79 @@ func TestServiceSearchPreservesSearchParametersForOpenAI(t *testing.T) {
 	require.Equal(t, "web", drv.req.SearchParameters.Sources[0].Type)
 	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "x_search")
 	require.Contains(t, drv.req.Messages[0].Content[0].Text, "web_search")
+}
+
+type mapPromptRegistry struct {
+	prompts map[string]*prompt.Prompt
+}
+
+func (m mapPromptRegistry) Get(slug string) (*prompt.Prompt, error) {
+	if p, ok := m.prompts[slug]; ok {
+		return p, nil
+	}
+	return nil, errors.New("prompt not found")
+}
+
+func (m mapPromptRegistry) List() []*prompt.Prompt {
+	out := make([]*prompt.Prompt, 0, len(m.prompts))
+	for _, p := range m.prompts {
+		out = append(out, p)
+	}
+	return out
+}
+
+func TestServiceOpenAIRewritesShippedDeepPromptAndOmitsJSONObjectForOpenSchemas(t *testing.T) {
+	defaults, err := prompt.LoadDefaults()
+	require.NoError(t, err)
+	reg := mapPromptRegistry{prompts: make(map[string]*prompt.Prompt, len(defaults))}
+	for _, p := range defaults {
+		reg.prompts[p.Config.Slug] = p
+	}
+	catalog := schema.NewCatalog(filepath.Join("..", "..", "schemas"))
+
+	newSvc := func() (*Service, *recordingDriver) {
+		drv := &recordingDriver{name: "openai"}
+		providers := &Registry{cfg: Config{DefaultProvider: "p"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"p": {
+				Enabled:     true,
+				AIProvider:  "openai",
+				Models:      map[string]string{"default": "gpt-4o"},
+				Credentials: []CredentialConfig{{APIKey: "k"}},
+			},
+		}
+		providers.drivers = map[string]driver.Driver{"p:p0": drv}
+		return &Service{Providers: providers, Registry: reg, Catalog: catalog}, drv
+	}
+
+	// 1) Shipped name-availability deep prompt: no x_search or "Search X" left.
+	svc, drv := newSvc()
+	_, err = svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", Depth: "deep", UseTools: true})
+	require.NoError(t, err)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "x_search")
+	require.NotContains(t, drv.req.Messages[1].Content[0].Text, "Search X")
+
+	// 2) Open-extension prompts (brand-proposal, domain-content) with web_search omit json_object before first hop.
+	for _, tc := range []struct {
+		slug string
+		vars map[string]string
+	}{
+		{slug: "brand-proposal", vars: map[string]string{"name": "test"}},
+		{slug: "domain-content", vars: map[string]string{"name": "example.com"}},
+	} {
+		svc, drv = newSvc()
+		_, err = svc.Generate(context.Background(), GenerateRequest{PromptSlug: tc.slug, Variables: tc.vars, UseTools: true})
+		require.NoError(t, err)
+		require.Nil(t, drv.req.ResponseFormat, "prompt %s should omit json_object when OpenAI web_search is active", tc.slug)
+	}
+
+	// 3) UseTools=false on OpenAI runs offline stripToolInstructions.
+	svc, drv = newSvc()
+	_, err = svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", Depth: "quick", UseTools: false})
+	require.NoError(t, err)
+	require.Nil(t, drv.req.SearchParameters)
+	require.Nil(t, drv.req.Tools)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "Use tools extensively")
 }
 
 func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testing.T) {
