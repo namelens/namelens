@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this project adheres to Semantic
 Versioning.
 
+## [0.2.9] - 2026-12-22
+
+Live web-search support across OpenAI and Anthropic expert backends alongside
+xAI (PRs #23–#24).
+
+### Added
+
+- **Anthropic live web search (`web_search_20250305`)** (#24): enabled
+  server-side web search (bounded to 3 uses per request) on web-search-enabled
+  Messages API calls. Added fail-closed validation for terminal stop reasons
+  (`end_turn` or `stop_sequence`), search tool errors and malformed result
+  items, and malformed or ambiguous multi-object JSON responses
+- **OpenAI Responses API live web search** (#23): routed web-search-enabled
+  OpenAI requests to `POST /v1/responses` with the `web_search` tool and flat
+  structured-output schema formatting while keeping non-search requests on
+  `/v1/chat/completions`; rejects non-completed response statuses (`failed`,
+  `incomplete`) and unsupported non-text content blocks
+
+### Fixed
+
+- **OpenAI strict JSON schema normalization** (#23): normalized expanded JSON
+  schemas recursively (`additionalProperties: false`, complete `required`
+  arrays, and stripping unsupported format keywords such as `uri`) to avoid
+  first-attempt schema-rejection fallbacks while preserving open-extension
+  formatting for `brand-proposal` and `domain-content` and omitting
+  `json_object` formatting when `web_search` is active
+- **Cross-provider search dispatch & prompt hygiene** (#23, #24): enabled
+  web-search dispatch for OpenAI and Anthropic alongside xAI, rewrote `x_search`
+  prompt instructions to `web_search` guidance on live OpenAI/Anthropic calls
+  (retaining offline tool stripping when tool use is disabled), aligned
+  provider-specific web-search tool aliases, normalized search-tool names
+  case-insensitively, and required a web-search source for required-search
+  prompts on non-xAI providers
+
 ## [0.2.8] - 2026-12-14
 
 Standalone release binary linkage fix and CLI output/flag ergonomics polish from
