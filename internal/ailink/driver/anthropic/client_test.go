@@ -307,11 +307,10 @@ func TestClientRejectsNonTerminalStopReasons(t *testing.T) {
 	}
 }
 
-func TestClientIgnoresTrailingProseAndQuotedJSONAfterValidAnswer(t *testing.T) {
+func TestClientIgnoresTrailingHarmlessBracedProseAfterValidAnswer(t *testing.T) {
 	for _, trailing := range []string{
 		"References use {draft} notation.",
 		"Malformed note {not: valid json}",
-		`Search hit: {"title":"Fulrun","summary":"A product"}`,
 	} {
 		resp, err := toDriverResponse(&messagesResponse{
 			StopReason: "end_turn",
@@ -345,54 +344,51 @@ func TestClientRejectsMalformedFinalJSONAfterEarlierValidJSON(t *testing.T) {
 	}
 }
 
-func TestClientSingleBlockPicksStandaloneAndLastValidJSONAndRejectsMalformed(t *testing.T) {
-	// Leading inline quoted hit followed by standalone assessment -> assessment wins.
-	resp, err := toDriverResponse(&messagesResponse{
-		StopReason: "end_turn",
-		Content: []responseContentBlock{
-			{Type: "text", Text: "Top hit: {\"title\":\"Fulrun\",\"summary\":\"A product\"}\n{\"summary\":\"conflict found\",\"risk_level\":\"high\"}"},
+func TestClientFailsClosedOnAmbiguousMultipleJSONObjects(t *testing.T) {
+	cases := []struct {
+		name   string
+		blocks []responseContentBlock
+	}{
+		{
+			name: "leading quoted hit plus assessment in one block",
+			blocks: []responseContentBlock{
+				{Type: "text", Text: "Top hit: {\"title\":\"Fulrun\",\"summary\":\"A product\"}\n{\"summary\":\"conflict found\",\"risk_level\":\"high\"}"},
+			},
 		},
-	})
-	require.NoError(t, err)
-	require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
-
-	// Standalone assessment followed by trailing inline OR standalone quoted hit -> assessment wins.
-	for _, body := range []string{
-		"{\"summary\":\"conflict found\",\"risk_level\":\"high\"}\nSearch hit: {\"title\":\"Fulrun\",\"summary\":\"A product\"}",
-		"{\"summary\":\"conflict found\",\"risk_level\":\"high\"}\nSearch hit:\n{\"title\":\"Fulrun\",\"summary\":\"A product\"}",
-		"{\"summary\":\"conflict found\",\"risk_level\":\"high\"}\n{\"title\":\"Fulrun\",\"summary\":\"A product\"}",
-	} {
-		resp, err = toDriverResponse(&messagesResponse{
-			StopReason: "end_turn",
-			Content:    []responseContentBlock{{Type: "text", Text: body}},
-		})
-		require.NoError(t, err)
-		require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
+		{
+			name: "assessment plus trailing quoted hit in one block",
+			blocks: []responseContentBlock{
+				{Type: "text", Text: "{\"summary\":\"conflict found\",\"risk_level\":\"high\"}\nSearch hit: {\"title\":\"Fulrun\",\"summary\":\"A product\"}"},
+			},
+		},
+		{
+			name: "earlier assessment plus prose-prefixed correction across blocks",
+			blocks: []responseContentBlock{
+				{Type: "text", Text: `{"summary":"earlier assessment","risk_level":"low"}`},
+				{Type: "text", Text: `Final answer: {"summary":"conflict found"}`},
+			},
+		},
+		{
+			name: "multiple non-assessment objects",
+			blocks: []responseContentBlock{
+				{Type: "text", Text: "{\"title\":\"A\",\"summary\":\"hit 1\"}\n{\"title\":\"B\",\"summary\":\"hit 2\"}"},
+			},
+		},
 	}
 
-	// Earlier standalone assessment followed by valid prose-prefixed correction -> correction wins.
-	resp, err = toDriverResponse(&messagesResponse{
-		StopReason: "end_turn",
-		Content: []responseContentBlock{
-			{Type: "text", Text: `{"summary":"earlier assessment","risk_level":"low"}`},
-			{Type: "text", Text: `Final answer: {"summary":"conflict found","risk_level":"high"}`},
-		},
-	})
-	require.NoError(t, err)
-	require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
-
-	// Multiple non-assessment objects -> fails closed.
-	_, err = toDriverResponse(&messagesResponse{
-		StopReason: "end_turn",
-		Content: []responseContentBlock{
-			{Type: "text", Text: "{\"title\":\"A\",\"summary\":\"hit 1\"}\n{\"title\":\"B\",\"summary\":\"hit 2\"}"},
-		},
-	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "ambiguous multiple JSON objects")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := toDriverResponse(&messagesResponse{
+				StopReason: "end_turn",
+				Content:    tc.blocks,
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "ambiguous multiple JSON objects")
+		})
+	}
 
 	// Valid fenced JSON followed by malformed trailing JSON -> fails closed.
-	_, err = toDriverResponse(&messagesResponse{
+	_, err := toDriverResponse(&messagesResponse{
 		StopReason: "end_turn",
 		Content: []responseContentBlock{
 			{Type: "text", Text: "```json\n{\"summary\":\"draft\"}\n```\nFinal: {\"summary\": broken}"},

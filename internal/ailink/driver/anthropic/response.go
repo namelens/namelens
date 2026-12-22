@@ -146,10 +146,10 @@ type jsonCandidate struct {
 // blocks in a single full-text scan:
 //   - Scans the entire post-tool text (including past any closing code fences)
 //   - Fails closed if any JSON-like object (containing '"') is malformed or truncated
-//   - When a single valid JSON object is present, returns it directly
-//   - When multiple valid JSON objects are present, selects the last object that
-//     carries structured response/assessment keys (ignoring quoted search snippets
-//     such as {"title":"...","summary":"..."}), and fails closed if none match.
+//   - Fails closed if multiple valid JSON objects appear in the post-tool text
+//     (preventing stale draft fallback or quoted search snippets from being
+//     silently selected as the structured response)
+//   - Returns the single valid JSON object when exactly one is present.
 func selectFinalJSONText(textParts []string) (string, error) {
 	if len(textParts) == 0 {
 		return "", nil
@@ -162,49 +162,10 @@ func selectFinalJSONText(textParts []string) (string, error) {
 	if len(candidates) == 0 {
 		return extractJSON(joined), nil
 	}
-	if len(candidates) == 1 {
-		return candidates[0].raw, nil
+	if len(candidates) > 1 {
+		return "", fmt.Errorf("ambiguous multiple JSON objects in response (%d found)", len(candidates))
 	}
-
-	// Multiple valid JSON objects present: prefer the last object carrying
-	// structured assessment/response keys so neither leading nor trailing quoted
-	// search snippets can override a real assessment, while a later prose-prefixed
-	// correction wins over an earlier draft assessment.
-	for i := len(candidates) - 1; i >= 0; i-- {
-		if looksLikeResponseObject(candidates[i].raw) {
-			return candidates[i].raw, nil
-		}
-	}
-	return "", fmt.Errorf("ambiguous multiple JSON objects in response without assessment fields")
-}
-
-func looksLikeResponseObject(raw string) bool {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
-		return false
-	}
-	for _, key := range []string{
-		"risk_level",
-		"likely_available",
-		"recommendations",
-		"mentions",
-		"insights",
-		"items",
-		"candidates",
-		"pronunciation",
-		"typeability",
-		"overall_suitability",
-		"brand_assessment",
-		"domain_analysis",
-		"domains",
-		"concepts",
-		"directions",
-	} {
-		if _, ok := fields[key]; ok {
-			return true
-		}
-	}
-	return false
+	return candidates[0].raw, nil
 }
 
 // scanJSONCandidates scans the entire text for top-level JSON objects without
