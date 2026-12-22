@@ -90,10 +90,14 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
+	if driverReq.SearchParameters != nil {
+		driverReq.Tools = nil // Prefer search_parameters for search-capable drivers; avoid conflicts
+	}
+
 	// Live web search is supported on xAI, OpenAI (/v1/responses), and Anthropic
 	// (web_search_20250305). Other drivers (or requests without attached search
 	// tools) run offline with tool instructions stripped.
-	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() != "xai" && !requestHasOpenAIWebSearch(driverReq)) {
+	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() != "xai" && !requestHasProviderWebSearch(resolved.Driver.Name(), driverReq)) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -116,9 +120,6 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		if resolved.Driver.Name() == "openai" && driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
 			driverReq.ResponseFormat = nil
 		}
-	}
-	if driverReq.SearchParameters != nil {
-		driverReq.Tools = nil // Prefer search_parameters for search-capable drivers; avoid conflicts
 	}
 
 	duration := s.Providers.cfg.DefaultTimeout
@@ -245,10 +246,14 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
+	if driverReq.SearchParameters != nil {
+		driverReq.Tools = nil
+	}
+
 	// Live web search is supported on xAI, OpenAI (/v1/responses), and Anthropic
 	// (web_search_20250305). Other drivers (or requests without attached search
 	// tools) run offline with tool instructions stripped.
-	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() != "xai" && !requestHasOpenAIWebSearch(driverReq)) {
+	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() != "xai" && !requestHasProviderWebSearch(resolved.Driver.Name(), driverReq)) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -271,9 +276,6 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		if resolved.Driver.Name() == "openai" && driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
 			driverReq.ResponseFormat = nil
 		}
-	}
-	if driverReq.SearchParameters != nil {
-		driverReq.Tools = nil
 	}
 
 	duration := s.Providers.cfg.DefaultTimeout
@@ -433,9 +435,12 @@ func buildSearchParams(tools []prompt.ToolConfig, enabled bool) *driver.SearchPa
 		ReturnCitations: true,
 	}
 	sourceMap := map[string]string{
-		"web_search":  "web",
-		"x_search":    "x",
-		"live_search": "web", // fallback
+		"web":                 "web",
+		"web_search":          "web",
+		"x_search":            "x",
+		"live_search":         "web",
+		"web_search_preview":  "web",
+		"web_search_20250305": "web",
 	}
 	for _, tool := range tools {
 		if srcType, ok := sourceMap[tool.Type]; ok {

@@ -99,6 +99,18 @@ func TestServiceSearchPreservesSearchParametersForAnthropic(t *testing.T) {
 	require.Nil(t, drv.req.SearchParameters)
 	require.Nil(t, drv.req.Tools)
 	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "Use tools extensively")
+
+	// Provider-specific tool alias alignment.
+	require.True(t, requestHasProviderWebSearch("anthropic", &driver.Request{Tools: []driver.Tool{{Type: "web_search_20250305"}}}))
+	require.False(t, requestHasProviderWebSearch("openai", &driver.Request{Tools: []driver.Tool{{Type: "web_search_20250305"}}}))
+	require.True(t, requestHasProviderWebSearch("openai", &driver.Request{Tools: []driver.Tool{{Type: "web_search_preview"}}}))
+	require.False(t, requestHasProviderWebSearch("anthropic", &driver.Request{Tools: []driver.Tool{{Type: "web_search_preview"}}}))
+
+	// Prompt declaring [web_search_20250305, x_search] preserves web source in SearchParameters.
+	params := buildSearchParams([]prompt.ToolConfig{{Type: "web_search_20250305"}, {Type: "x_search"}}, true)
+	require.NotNil(t, params)
+	require.Len(t, params.Sources, 2)
+	require.Equal(t, "web", params.Sources[0].Type)
 }
 
 func TestServiceSearchPreservesSearchParametersForOpenAI(t *testing.T) {

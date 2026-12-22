@@ -193,7 +193,7 @@ func TestClientHandlesMaxTokens(t *testing.T) {
 			"role": "assistant",
 			"content": [{"type": "text", "text": "ok"}],
 			"model": "claude-3-haiku-20240307",
-			"stop_reason": "max_tokens"
+			"stop_reason": "end_turn"
 		}`))
 	}))
 	defer server.Close()
@@ -211,7 +211,7 @@ func TestClientHandlesMaxTokens(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	require.Equal(t, "length", resp.FinishReason)
+	require.Equal(t, "stop", resp.FinishReason)
 }
 
 func TestClientName(t *testing.T) {
@@ -274,21 +274,53 @@ func TestClientSendsWebSearchToolAndParsesInterleavedBlocks(t *testing.T) {
 	require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
 }
 
-func TestClientRejectsRefusalStopReason(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"msg_ref","type":"message","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"cannot comply"}]}`))
-	}))
-	defer server.Close()
+func TestClientRejectsNonTerminalStopReasons(t *testing.T) {
+	cases := []struct {
+		name       string
+		stopReason string
+		wantErr    string
+	}{
+		{name: "refusal", stopReason: "refusal", wantErr: "refused"},
+		{name: "pause_turn with valid json", stopReason: "pause_turn", wantErr: "stop_reason=pause_turn"},
+		{name: "max_tokens with valid json", stopReason: "max_tokens", wantErr: "stop_reason=max_tokens"},
+		{name: "context window exceeded", stopReason: "model_context_window_exceeded", wantErr: "stop_reason=model_context_window_exceeded"},
+	}
 
-	client := NewClient(server.URL, "test-key")
-	client.HTTPClient = server.Client()
-	_, err := client.Complete(context.Background(), &driver.Request{
-		Model:    "claude-sonnet-4-6",
-		Messages: []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "hi"}}}},
-	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "refused")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","stop_reason":"` + tc.stopReason + `","content":[{"type":"text","text":"{\"summary\":\"partial\"}"}]}`))
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, "test-key")
+			client.HTTPClient = server.Client()
+			_, err := client.Complete(context.Background(), &driver.Request{
+				Model:    "claude-sonnet-4-6",
+				Messages: []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "hi"}}}},
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestClientIgnoresTrailingNonJSONBracesAfterValidAnswer(t *testing.T) {
+	for _, trailing := range []string{
+		"References use {draft} notation.",
+		"Malformed note {not: valid json}",
+	} {
+		resp, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "text", Text: `{"summary":"real answer","risk_level":"low"}`},
+				{Type: "text", Text: trailing},
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, `{"summary":"real answer","risk_level":"low"}`, resp.Content[0].Text)
+	}
 }
 
 func TestBuildMessagesRequestValidation(t *testing.T) {

@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -38,8 +39,11 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 		return nil, fmt.Errorf("empty response")
 	}
 
-	if resp.StopReason == "refusal" {
-		return nil, fmt.Errorf("model refused request")
+	if reason := strings.TrimSpace(resp.StopReason); reason != "" && reason != "end_turn" && reason != "stop_sequence" {
+		if reason == "refusal" {
+			return nil, fmt.Errorf("model refused request")
+		}
+		return nil, fmt.Errorf("response did not complete: stop_reason=%s", reason)
 	}
 
 	// Extract text content from response blocks (skipping server_tool_use and
@@ -51,13 +55,13 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 		}
 	}
 
-	// Prefer extracting JSON from the last text block that contains a complete
-	// JSON object (server-side web search often emits pre-search narration text
-	// blocks before tool use, followed by the final JSON answer).
+	// Prefer extracting a valid JSON object from the last text block that
+	// contains one (server-side web search often emits pre-search narration
+	// blocks before tool use, and trailing prose may contain non-JSON braces).
 	text := ""
 	for i := len(textParts) - 1; i >= 0; i-- {
 		candidate := extractJSON(textParts[i])
-		if strings.HasPrefix(candidate, "{") && strings.HasSuffix(candidate, "}") {
+		if strings.HasPrefix(candidate, "{") && json.Valid([]byte(candidate)) {
 			text = candidate
 			break
 		}

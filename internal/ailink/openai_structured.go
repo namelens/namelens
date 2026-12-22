@@ -68,6 +68,10 @@ func fallbackToJSONObject(req *driver.Request) {
 }
 
 func requestHasOpenAIWebSearch(req *driver.Request) bool {
+	return requestHasProviderWebSearch("openai", req)
+}
+
+func requestHasProviderWebSearch(driverName string, req *driver.Request) bool {
 	if req == nil {
 		return false
 	}
@@ -81,8 +85,16 @@ func requestHasOpenAIWebSearch(req *driver.Request) bool {
 	}
 	for _, t := range req.Tools {
 		switch strings.ToLower(strings.TrimSpace(t.Type)) {
-		case "web", "web_search", "live_search", "web_search_preview", "web_search_20250305":
+		case "web", "web_search", "live_search":
 			return true
+		case "web_search_preview":
+			if driverName == "openai" {
+				return true
+			}
+		case "web_search_20250305":
+			if driverName == "anthropic" {
+				return true
+			}
 		}
 	}
 	return false
