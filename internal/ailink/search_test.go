@@ -106,11 +106,36 @@ func TestServiceSearchPreservesSearchParametersForAnthropic(t *testing.T) {
 	require.True(t, requestHasProviderWebSearch("openai", &driver.Request{Tools: []driver.Tool{{Type: "web_search_preview"}}}))
 	require.False(t, requestHasProviderWebSearch("anthropic", &driver.Request{Tools: []driver.Tool{{Type: "web_search_preview"}}}))
 
-	// Prompt declaring [web_search_20250305, x_search] preserves web source in SearchParameters.
-	params := buildSearchParams([]prompt.ToolConfig{{Type: "web_search_20250305"}, {Type: "x_search"}}, true)
+	// Prompt declaring [web_search_20250305, x_search] (including whitespace/case variants)
+	// preserves web source in SearchParameters across Search and Generate.
+	params := buildSearchParams([]prompt.ToolConfig{{Type: " WEB_SEARCH_20250305 "}, {Type: "x_search"}}, true)
 	require.NotNil(t, params)
 	require.Len(t, params.Sources, 2)
 	require.Equal(t, "web", params.Sources[0].Type)
+
+	mixedPrompt := &prompt.Prompt{Config: prompt.Config{
+		Slug:           "custom-mixed",
+		SystemTemplate: "sys",
+		UserTemplate:   "{{name}}",
+		Input:          prompt.InputSpec{RequiredVariables: []string{"name"}},
+		Tools:          []prompt.ToolConfig{{Type: " WEB_SEARCH_20250305 "}, {Type: "x_search"}},
+	}}
+	drvSearch := &recordingDriver{name: "anthropic"}
+	providersSearch := &Registry{cfg: Config{DefaultProvider: "p"}}
+	providersSearch.cfg.Providers = map[string]ProviderInstanceConfig{
+		"p": {Enabled: true, AIProvider: "anthropic", Models: map[string]string{"default": "claude-sonnet-4-6"}, Credentials: []CredentialConfig{{APIKey: "k"}}},
+	}
+	providersSearch.drivers = map[string]driver.Driver{"p:p0": drvSearch}
+	svcMixed := &Service{Providers: providersSearch, Registry: stubPromptRegistry{prompt: mixedPrompt}}
+	_, err = svcMixed.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "custom-mixed", UseTools: true})
+	require.NoError(t, err)
+	require.NotNil(t, drvSearch.req.SearchParameters)
+	require.Equal(t, "web", drvSearch.req.SearchParameters.Sources[0].Type)
+
+	_, err = svcMixed.Generate(context.Background(), GenerateRequest{PromptSlug: "custom-mixed", Variables: map[string]string{"name": "test"}, UseTools: true})
+	require.NoError(t, err)
+	require.NotNil(t, drvSearch.req.SearchParameters)
+	require.Equal(t, "web", drvSearch.req.SearchParameters.Sources[0].Type)
 }
 
 func TestServiceSearchPreservesSearchParametersForOpenAI(t *testing.T) {

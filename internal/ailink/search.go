@@ -443,7 +443,7 @@ func buildSearchParams(tools []prompt.ToolConfig, enabled bool) *driver.SearchPa
 		"web_search_20250305": "web",
 	}
 	for _, tool := range tools {
-		if srcType, ok := sourceMap[tool.Type]; ok {
+		if srcType, ok := sourceMap[strings.ToLower(strings.TrimSpace(tool.Type))]; ok {
 			params.Sources = append(params.Sources, driver.Source{Type: srcType})
 		}
 	}
