@@ -60,9 +60,30 @@ func fallbackToJSONObject(req *driver.Request) {
 	}
 	// OpenAI's Responses API forbids combining web_search with json_object mode;
 	// clear ResponseFormat so the model returns JSON per the prompt instructions.
-	if req.SearchParameters != nil {
+	if requestHasOpenAIWebSearch(req) {
 		req.ResponseFormat = nil
 		return
 	}
 	req.ResponseFormat = &driver.ResponseFormat{Type: "json_object"}
+}
+
+func requestHasOpenAIWebSearch(req *driver.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.SearchParameters != nil {
+		for _, src := range req.SearchParameters.Sources {
+			switch strings.ToLower(strings.TrimSpace(src.Type)) {
+			case "web", "web_search", "live_search":
+				return true
+			}
+		}
+	}
+	for _, t := range req.Tools {
+		switch strings.ToLower(strings.TrimSpace(t.Type)) {
+		case "web", "web_search", "live_search", "web_search_preview":
+			return true
+		}
+	}
+	return false
 }

@@ -36,3 +36,12 @@ func TestOpenAISchemaForPromptExpandsRefAndEnforcesStrictObjectRules(t *testing.
 	dateProp := mentionProps["date"].(map[string]any)
 	require.Equal(t, "date-time", dateProp["format"], "supported format 'date-time' should be preserved")
 }
+
+func TestOpenAISchemaForPromptSkipsStrictSchemaForOpenExtensionPrompts(t *testing.T) {
+	catalog := schema.NewCatalog(filepath.Join("..", "..", "schemas"))
+
+	for _, slug := range []string{"brand-proposal", "domain-content"} {
+		def := &prompt.Prompt{Config: prompt.Config{Slug: slug, ResponseSchema: map[string]any{"$ref": "ailink/v0/search-response"}}}
+		require.Nil(t, openAISchemaForPrompt(def, catalog), "prompt %s should not be closed into strict json_schema", slug)
+	}
+}

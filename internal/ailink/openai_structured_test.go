@@ -37,3 +37,12 @@ func TestFallbackClearsResponseFormatWhenWebSearchActive(t *testing.T) {
 	fallbackToJSONObject(req)
 	require.Nil(t, req.ResponseFormat)
 }
+
+func TestFallbackClearsResponseFormatWhenToolOnlyWebSearchActive(t *testing.T) {
+	req := &driver.Request{
+		Tools:          []driver.Tool{{Type: "web_search_preview"}},
+		ResponseFormat: &driver.ResponseFormat{Type: "json_schema", JSONSchema: &driver.JSONSchema{Name: "x", Strict: true, Schema: map[string]any{"type": "object"}}},
+	}
+	fallbackToJSONObject(req)
+	require.Nil(t, req.ResponseFormat)
+}

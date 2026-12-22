@@ -78,10 +78,21 @@ func toDriverResponse(resp *chatCompletionResponse) (*driver.Response, error) {
 
 // responsesAPIResponse is for OpenAI's /v1/responses endpoint.
 type responsesAPIResponse struct {
-	ID     string                `json:"id"`
-	Status string                `json:"status,omitempty"`
-	Output []responsesOutputItem `json:"output"`
-	Usage  *responsesUsage       `json:"usage,omitempty"`
+	ID                string                     `json:"id"`
+	Status            string                     `json:"status,omitempty"`
+	Error             *responsesAPIError         `json:"error,omitempty"`
+	IncompleteDetails *responsesIncompleteDetail `json:"incomplete_details,omitempty"`
+	Output            []responsesOutputItem      `json:"output"`
+	Usage             *responsesUsage            `json:"usage,omitempty"`
+}
+
+type responsesAPIError struct {
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+type responsesIncompleteDetail struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 type responsesOutputItem struct {
@@ -104,7 +115,21 @@ type responsesUsage struct {
 }
 
 func toDriverResponseFromResponses(resp *responsesAPIResponse) (*driver.Response, error) {
-	if resp == nil || len(resp.Output) == 0 {
+	if resp == nil {
+		return nil, fmt.Errorf("empty response output")
+	}
+
+	if status := strings.TrimSpace(resp.Status); status != "" && status != "completed" {
+		if resp.Error != nil && strings.TrimSpace(resp.Error.Message) != "" {
+			return nil, fmt.Errorf("response %s: %s", status, strings.TrimSpace(resp.Error.Message))
+		}
+		if resp.IncompleteDetails != nil && strings.TrimSpace(resp.IncompleteDetails.Reason) != "" {
+			return nil, fmt.Errorf("response %s: %s", status, strings.TrimSpace(resp.IncompleteDetails.Reason))
+		}
+		return nil, fmt.Errorf("response did not complete: status=%s", status)
+	}
+
+	if len(resp.Output) == 0 {
 		return nil, fmt.Errorf("empty response output")
 	}
 
@@ -139,14 +164,9 @@ func toDriverResponseFromResponses(resp *responsesAPIResponse) (*driver.Response
 		return nil, fmt.Errorf("model refused request: %s", strings.Join(refusals, "; "))
 	}
 
-	finishReason := "stop"
-	if resp.Status == "incomplete" {
-		finishReason = "length"
-	}
-
 	response := &driver.Response{
 		Content:      []content.ContentBlock{{Type: content.ContentTypeText, Text: strings.Join(textParts, "\n")}},
-		FinishReason: finishReason,
+		FinishReason: "stop",
 	}
 
 	if resp.Usage != nil {

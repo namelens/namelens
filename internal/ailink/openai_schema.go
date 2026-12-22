@@ -14,6 +14,13 @@ func openAISchemaForPrompt(def *prompt.Prompt, catalog *schema.Catalog) map[stri
 	if def == nil {
 		return nil
 	}
+	// Prompts that reuse the shared search-response base schema while requesting
+	// additional prompt-specific top-level sections rely on open additionalProperties.
+	// Closing them for OpenAI strict json_schema would prevent those sections from
+	// being emitted, so leave them on non-strict JSON formatting.
+	if usesOpenExtensionSchema(def) {
+		return nil
+	}
 	schemaDef := def.Config.ResponseSchema
 	if len(schemaDef) == 0 {
 		return nil
@@ -129,6 +136,18 @@ func isObjectSchema(node map[string]any) bool {
 	}
 	_, hasProps := node["properties"].(map[string]any)
 	return hasProps
+}
+
+func usesOpenExtensionSchema(def *prompt.Prompt) bool {
+	if def == nil {
+		return false
+	}
+	switch strings.TrimSpace(def.Config.Slug) {
+	case "brand-proposal", "domain-content":
+		return true
+	default:
+		return false
+	}
 }
 
 func isOpenAISupportedFormat(format string) bool {

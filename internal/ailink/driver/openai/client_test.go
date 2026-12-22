@@ -105,6 +105,61 @@ func TestClientRoutesWebSearchToResponsesAPI(t *testing.T) {
 	require.Contains(t, resp.Content[0].Text, "conflict found")
 }
 
+func TestClientResponsesRejectsNonCompletedStatus(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "failed with valid json",
+			body:    `{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"upstream boom"},"output":[{"type":"message","content":[{"type":"output_text","text":"{\"summary\":\"ok\"}"}]}]}`,
+			wantErr: "response failed: upstream boom",
+		},
+		{
+			name:    "incomplete with valid json",
+			body:    `{"id":"resp_2","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"{\"summary\":\"ok\"}"}]}]}`,
+			wantErr: "response incomplete: max_output_tokens",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, "test-key")
+			client.HTTPClient = server.Client()
+			_, err := client.Complete(context.Background(), &driver.Request{
+				Model:            "gpt-4o",
+				Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "usr"}}}},
+				SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestClientResponsesRejectsUnsupportedContentBlocks(t *testing.T) {
+	client := NewClient("https://example.invalid", "test-key")
+	for _, blocks := range [][]content.ContentBlock{
+		{{Type: content.ContentTypeText, Text: "hi"}, {Type: "image_url", Text: "img"}},
+		{{Type: "application/json", Text: "{}"}},
+	} {
+		_, err := client.Complete(context.Background(), &driver.Request{
+			Model:            "gpt-4o",
+			Messages:         []content.Message{{Role: "user", Content: blocks}},
+			SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "unsupported content type")
+	}
+}
+
 func TestClientSendsRequestAndParsesResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/chat/completions", r.URL.Path)

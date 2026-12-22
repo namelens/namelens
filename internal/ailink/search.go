@@ -103,6 +103,14 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 				driverReq.Messages[i].Content[j].Text = stripToolInstructions(driverReq.Messages[i].Content[j].Text)
 			}
 		}
+	} else if resolved.Driver.Name() == "openai" {
+		// OpenAI Responses API supports web_search, not x_search; rewrite x_search
+		// guidance so the model does not invent X-only tool results.
+		for i := range driverReq.Messages {
+			for j := range driverReq.Messages[i].Content {
+				driverReq.Messages[i].Content[j].Text = stripXSearchInstructions(driverReq.Messages[i].Content[j].Text)
+			}
+		}
 	}
 	if driverReq.SearchParameters != nil {
 		driverReq.Tools = nil // Prefer search_parameters for search-capable drivers; avoid conflicts
@@ -243,6 +251,14 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		for i := range driverReq.Messages {
 			for j := range driverReq.Messages[i].Content {
 				driverReq.Messages[i].Content[j].Text = stripToolInstructions(driverReq.Messages[i].Content[j].Text)
+			}
+		}
+	} else if resolved.Driver.Name() == "openai" {
+		// OpenAI Responses API supports web_search, not x_search; rewrite x_search
+		// guidance so the model does not invent X-only tool results.
+		for i := range driverReq.Messages {
+			for j := range driverReq.Messages[i].Content {
+				driverReq.Messages[i].Content[j].Text = stripXSearchInstructions(driverReq.Messages[i].Content[j].Text)
 			}
 		}
 	}
@@ -665,6 +681,19 @@ func (s *Service) validateResponse(def *prompt.Prompt, payload []byte) error {
 // stripToolInstructions removes tool-related instructions from prompts when tools
 // are not available. This prevents models like Claude from hallucinating tool calls
 // when they see tool instructions but no actual tool definitions are provided.
+// stripXSearchInstructions rewrites x_search instructions for providers (like
+// OpenAI) that support web_search but not x_search, preventing the model from
+// fabricating X-tool results.
+func stripXSearchInstructions(text string) string {
+	replacer := strings.NewReplacer(
+		"Start with broad x_search for mentions/handles on X, then web_search for domains, trademarks, unofficial sites, news.",
+		"Use web_search for domains, trademarks, social/X mentions visible on the web, unofficial sites, and news (do not invent X results you did not observe via web_search).",
+		"x_search",
+		"web_search",
+	)
+	return replacer.Replace(text)
+}
+
 func stripToolInstructions(text string) string {
 	// Remove lines containing tool-related instructions
 	lines := strings.Split(text, "\n")

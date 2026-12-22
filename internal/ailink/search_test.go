@@ -74,7 +74,12 @@ func TestServiceSearchPreservesSearchParametersForOpenAI(t *testing.T) {
 	}
 	providers.drivers = map[string]driver.Driver{"p:p0": drv}
 
-	promptDef := &prompt.Prompt{Config: prompt.Config{Slug: "name-availability", SystemTemplate: "sys", UserTemplate: "usr", Tools: []prompt.ToolConfig{{Type: "web_search"}}}}
+	promptDef := &prompt.Prompt{Config: prompt.Config{
+		Slug:           "name-availability",
+		SystemTemplate: "Start with broad x_search for mentions/handles on X, then web_search for domains, trademarks, unofficial sites, news.",
+		UserTemplate:   "usr",
+		Tools:          []prompt.ToolConfig{{Type: "web_search"}, {Type: "x_search"}},
+	}}
 	svc := &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}
 
 	resp, err := svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", UseTools: true})
@@ -82,8 +87,10 @@ func TestServiceSearchPreservesSearchParametersForOpenAI(t *testing.T) {
 	require.NotNil(t, resp)
 	require.NotNil(t, drv.req)
 	require.NotNil(t, drv.req.SearchParameters)
-	require.Len(t, drv.req.SearchParameters.Sources, 1)
+	require.Len(t, drv.req.SearchParameters.Sources, 2)
 	require.Equal(t, "web", drv.req.SearchParameters.Sources[0].Type)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "x_search")
+	require.Contains(t, drv.req.Messages[0].Content[0].Text, "web_search")
 }
 
 func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testing.T) {

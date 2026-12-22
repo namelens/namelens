@@ -113,9 +113,13 @@ func buildResponsesRequest(req *driver.Request) (*responsesAPIRequest, error) {
 
 	input := make([]responsesInputMessage, 0, len(req.Messages))
 	for _, msg := range req.Messages {
+		text, err := extractTextContent(msg.Content)
+		if err != nil {
+			return nil, err
+		}
 		input = append(input, responsesInputMessage{
 			Role:    msg.Role,
-			Content: extractTextContent(msg.Content),
+			Content: text,
 		})
 	}
 
@@ -140,14 +144,17 @@ func buildResponsesRequest(req *driver.Request) (*responsesAPIRequest, error) {
 	return payload, nil
 }
 
-func extractTextContent(blocks []content.ContentBlock) string {
+func extractTextContent(blocks []content.ContentBlock) (string, error) {
 	var parts []string
 	for _, block := range blocks {
-		if block.Type == content.ContentTypeText && block.Text != "" {
+		if block.Type != content.ContentTypeText {
+			return "", fmt.Errorf("unsupported content type: %s", block.Type)
+		}
+		if block.Text != "" {
 			parts = append(parts, block.Text)
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(parts, "\n"), nil
 }
 
 func buildChatRequest(req *driver.Request) (*chatCompletionRequest, error) {
