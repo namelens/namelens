@@ -90,10 +90,14 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
-	// Live web search is supported on xAI and OpenAI (/v1/responses).
-	// Other drivers (or requests without attached search tools) run offline with
-	// tool instructions stripped.
-	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() == "openai" && !requestHasOpenAIWebSearch(driverReq)) {
+	if driverReq.SearchParameters != nil {
+		driverReq.Tools = nil // Prefer search_parameters for search-capable drivers; avoid conflicts
+	}
+
+	// Live web search is supported on xAI, OpenAI (/v1/responses), and Anthropic
+	// (web_search_20250305). Other drivers (or requests without attached search
+	// tools) run offline with tool instructions stripped.
+	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() != "xai" && !requestHasProviderWebSearch(resolved.Driver.Name(), driverReq)) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -104,8 +108,8 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 				driverReq.Messages[i].Content[j].Text = stripToolInstructions(driverReq.Messages[i].Content[j].Text)
 			}
 		}
-	} else if resolved.Driver.Name() == "openai" {
-		// OpenAI Responses API supports web_search, not x_search; rewrite x_search
+	} else if resolved.Driver.Name() != "xai" {
+		// OpenAI and Anthropic support web_search, not x_search; rewrite x_search
 		// guidance so the model does not invent X-only tool results.
 		for i := range driverReq.Messages {
 			for j := range driverReq.Messages[i].Content {
@@ -113,12 +117,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 			}
 		}
 		// OpenAI Responses API forbids json_object alongside web_search.
-		if driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
+		if resolved.Driver.Name() == "openai" && driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
 			driverReq.ResponseFormat = nil
 		}
-	}
-	if driverReq.SearchParameters != nil {
-		driverReq.Tools = nil // Prefer search_parameters for search-capable drivers; avoid conflicts
 	}
 
 	duration := s.Providers.cfg.DefaultTimeout
@@ -245,10 +246,14 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
-	// Live web search is supported on xAI and OpenAI (/v1/responses).
-	// Other drivers (or requests without attached search tools) run offline with
-	// tool instructions stripped.
-	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() == "openai" && !requestHasOpenAIWebSearch(driverReq)) {
+	if driverReq.SearchParameters != nil {
+		driverReq.Tools = nil
+	}
+
+	// Live web search is supported on xAI, OpenAI (/v1/responses), and Anthropic
+	// (web_search_20250305). Other drivers (or requests without attached search
+	// tools) run offline with tool instructions stripped.
+	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() != "xai" && !requestHasProviderWebSearch(resolved.Driver.Name(), driverReq)) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -259,8 +264,8 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 				driverReq.Messages[i].Content[j].Text = stripToolInstructions(driverReq.Messages[i].Content[j].Text)
 			}
 		}
-	} else if resolved.Driver.Name() == "openai" {
-		// OpenAI Responses API supports web_search, not x_search; rewrite x_search
+	} else if resolved.Driver.Name() != "xai" {
+		// OpenAI and Anthropic support web_search, not x_search; rewrite x_search
 		// guidance so the model does not invent X-only tool results.
 		for i := range driverReq.Messages {
 			for j := range driverReq.Messages[i].Content {
@@ -268,12 +273,9 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 			}
 		}
 		// OpenAI Responses API forbids json_object alongside web_search.
-		if driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
+		if resolved.Driver.Name() == "openai" && driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
 			driverReq.ResponseFormat = nil
 		}
-	}
-	if driverReq.SearchParameters != nil {
-		driverReq.Tools = nil
 	}
 
 	duration := s.Providers.cfg.DefaultTimeout
@@ -341,7 +343,7 @@ func driverSupportsWebSearch(drv driver.Driver) bool {
 		return false
 	}
 	switch drv.Name() {
-	case "xai", "openai":
+	case "xai", "openai", "anthropic":
 		return true
 	default:
 		return false
@@ -355,16 +357,29 @@ func validatePromptProviderCompatibility(registry *Registry, def *prompt.Prompt,
 	if resolved == nil || resolved.Driver == nil {
 		return nil
 	}
-	if driverSupportsWebSearch(resolved.Driver) {
+	if resolved.Driver.Name() == "xai" {
+		return nil
+	}
+	if driverSupportsWebSearch(resolved.Driver) && hasWebSearchTools(def.Config.Tools) {
 		return nil
 	}
 
-	suggestion := "configure an xAI or OpenAI provider"
+	suggestion := "configure an xAI, OpenAI, or Anthropic provider"
 	if providerID := suggestedXAIProviderID(registry); providerID != "" {
 		suggestion = fmt.Sprintf("use --provider %s", providerID)
 	}
 
 	return fmt.Errorf("prompt %q requires web_search tool support; selected provider %q cannot satisfy it in this integration. %s", def.Config.Slug, resolved.ProviderID, suggestion)
+}
+
+func hasWebSearchTools(tools []prompt.ToolConfig) bool {
+	for _, tool := range tools {
+		switch strings.ToLower(strings.TrimSpace(tool.Type)) {
+		case "web", "web_search", "live_search", "web_search_preview", "web_search_20250305":
+			return true
+		}
+	}
+	return false
 }
 
 func promptRequiresLiveSearchProvider(def *prompt.Prompt) bool {
@@ -395,8 +410,8 @@ func promptResponseSchemaRef(def *prompt.Prompt) string {
 
 func hasSearchTools(tools []prompt.ToolConfig) bool {
 	for _, tool := range tools {
-		switch strings.TrimSpace(tool.Type) {
-		case "web_search", "x_search", "live_search":
+		switch strings.ToLower(strings.TrimSpace(tool.Type)) {
+		case "web", "web_search", "x_search", "live_search", "web_search_preview", "web_search_20250305":
 			return true
 		}
 	}
@@ -433,12 +448,15 @@ func buildSearchParams(tools []prompt.ToolConfig, enabled bool) *driver.SearchPa
 		ReturnCitations: true,
 	}
 	sourceMap := map[string]string{
-		"web_search":  "web",
-		"x_search":    "x",
-		"live_search": "web", // fallback
+		"web":                 "web",
+		"web_search":          "web",
+		"x_search":            "x",
+		"live_search":         "web",
+		"web_search_preview":  "web",
+		"web_search_20250305": "web",
 	}
 	for _, tool := range tools {
-		if srcType, ok := sourceMap[tool.Type]; ok {
+		if srcType, ok := sourceMap[strings.ToLower(strings.TrimSpace(tool.Type))]; ok {
 			params.Sources = append(params.Sources, driver.Source{Type: srcType})
 		}
 	}

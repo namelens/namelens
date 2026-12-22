@@ -33,14 +33,14 @@ func (d *recordingDriver) Name() string { return d.name }
 func (d *recordingDriver) Capabilities() driver.Capabilities { return driver.Capabilities{} }
 
 func TestServiceSearchDropsSearchParametersForOfflineDrivers(t *testing.T) {
-	drv := &recordingDriver{name: "anthropic"}
+	drv := &recordingDriver{name: "custom-offline"}
 
 	providers := &Registry{cfg: Config{}}
 	providers.cfg.DefaultProvider = "p"
 	providers.cfg.Providers = map[string]ProviderInstanceConfig{
 		"p": {
 			Enabled:     true,
-			AIProvider:  "anthropic",
+			AIProvider:  "custom-offline",
 			Models:      map[string]string{"default": "m"},
 			Credentials: []CredentialConfig{{APIKey: "k"}},
 		},
@@ -58,6 +58,84 @@ func TestServiceSearchDropsSearchParametersForOfflineDrivers(t *testing.T) {
 	require.NotNil(t, drv.req)
 	require.Nil(t, drv.req.SearchParameters)
 	require.Nil(t, drv.req.Tools)
+}
+
+func TestServiceSearchPreservesSearchParametersForAnthropic(t *testing.T) {
+	defaults, err := prompt.LoadDefaults()
+	require.NoError(t, err)
+	reg := mapPromptRegistry{prompts: make(map[string]*prompt.Prompt, len(defaults))}
+	for _, p := range defaults {
+		reg.prompts[p.Config.Slug] = p
+	}
+	catalog := schema.NewCatalog(filepath.Join("..", "..", "schemas"))
+
+	newSvc := func() (*Service, *recordingDriver) {
+		drv := &recordingDriver{name: "anthropic"}
+		providers := &Registry{cfg: Config{DefaultProvider: "p"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"p": {
+				Enabled:     true,
+				AIProvider:  "anthropic",
+				Models:      map[string]string{"default": "claude-sonnet-4-6"},
+				Credentials: []CredentialConfig{{APIKey: "k"}},
+			},
+		}
+		providers.drivers = map[string]driver.Driver{"p:p0": drv}
+		return &Service{Providers: providers, Registry: reg, Catalog: catalog}, drv
+	}
+
+	// Live search preserves SearchParameters and rewrites shipped deep X-search instructions.
+	svc, drv := newSvc()
+	_, err = svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", Depth: "deep", UseTools: true})
+	require.NoError(t, err)
+	require.NotNil(t, drv.req.SearchParameters)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "x_search")
+	require.NotContains(t, drv.req.Messages[1].Content[0].Text, "Search X")
+
+	// UseTools=false takes the offline strip path.
+	svc, drv = newSvc()
+	_, err = svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", Depth: "quick", UseTools: false})
+	require.NoError(t, err)
+	require.Nil(t, drv.req.SearchParameters)
+	require.Nil(t, drv.req.Tools)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "Use tools extensively")
+
+	// Provider-specific tool alias alignment.
+	require.True(t, requestHasProviderWebSearch("anthropic", &driver.Request{Tools: []driver.Tool{{Type: "web_search_20250305"}}}))
+	require.False(t, requestHasProviderWebSearch("openai", &driver.Request{Tools: []driver.Tool{{Type: "web_search_20250305"}}}))
+	require.True(t, requestHasProviderWebSearch("openai", &driver.Request{Tools: []driver.Tool{{Type: "web_search_preview"}}}))
+	require.False(t, requestHasProviderWebSearch("anthropic", &driver.Request{Tools: []driver.Tool{{Type: "web_search_preview"}}}))
+
+	// Prompt declaring [web_search_20250305, x_search] (including whitespace/case variants)
+	// preserves web source in SearchParameters across Search and Generate.
+	params := buildSearchParams([]prompt.ToolConfig{{Type: " WEB_SEARCH_20250305 "}, {Type: "x_search"}}, true)
+	require.NotNil(t, params)
+	require.Len(t, params.Sources, 2)
+	require.Equal(t, "web", params.Sources[0].Type)
+
+	mixedPrompt := &prompt.Prompt{Config: prompt.Config{
+		Slug:           "custom-mixed",
+		SystemTemplate: "sys",
+		UserTemplate:   "{{name}}",
+		Input:          prompt.InputSpec{RequiredVariables: []string{"name"}},
+		Tools:          []prompt.ToolConfig{{Type: " WEB_SEARCH_20250305 "}, {Type: "x_search"}},
+	}}
+	drvSearch := &recordingDriver{name: "anthropic"}
+	providersSearch := &Registry{cfg: Config{DefaultProvider: "p"}}
+	providersSearch.cfg.Providers = map[string]ProviderInstanceConfig{
+		"p": {Enabled: true, AIProvider: "anthropic", Models: map[string]string{"default": "claude-sonnet-4-6"}, Credentials: []CredentialConfig{{APIKey: "k"}}},
+	}
+	providersSearch.drivers = map[string]driver.Driver{"p:p0": drvSearch}
+	svcMixed := &Service{Providers: providersSearch, Registry: stubPromptRegistry{prompt: mixedPrompt}}
+	_, err = svcMixed.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "custom-mixed", UseTools: true})
+	require.NoError(t, err)
+	require.NotNil(t, drvSearch.req.SearchParameters)
+	require.Equal(t, "web", drvSearch.req.SearchParameters.Sources[0].Type)
+
+	_, err = svcMixed.Generate(context.Background(), GenerateRequest{PromptSlug: "custom-mixed", Variables: map[string]string{"name": "test"}, UseTools: true})
+	require.NoError(t, err)
+	require.NotNil(t, drvSearch.req.SearchParameters)
+	require.Equal(t, "web", drvSearch.req.SearchParameters.Sources[0].Type)
 }
 
 func TestServiceSearchPreservesSearchParametersForOpenAI(t *testing.T) {
@@ -168,49 +246,92 @@ func TestServiceOpenAIRewritesShippedDeepPromptAndOmitsJSONObjectForOpenSchemas(
 }
 
 func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testing.T) {
-	drv := &recordingDriver{name: "anthropic"}
+	for _, tc := range []struct {
+		name     string
+		slug     string
+		toolType string
+	}{
+		{name: "web_search by slug", slug: "short-domain-finder", toolType: "web_search"},
+		{name: "web_search_20250305 by slug", slug: "short-domain-finder", toolType: "web_search_20250305"},
+		{name: "web_search_preview by schema ref", slug: "custom-finder", toolType: "web_search_preview"},
+		{name: "web alias by schema ref", slug: "custom-finder", toolType: "web"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := &recordingDriver{name: "custom-offline"}
 
-	providers := &Registry{cfg: Config{}}
-	providers.cfg.Providers = map[string]ProviderInstanceConfig{
-		"namelens-anthropic": {
-			Enabled:     true,
-			AIProvider:  "anthropic",
-			Models:      map[string]string{"default": "claude-sonnet-4-6"},
-			Credentials: []CredentialConfig{{APIKey: "k"}},
-		},
-		"namelens-xai": {
-			Enabled:     true,
-			AIProvider:  "xai",
-			Models:      map[string]string{"default": "grok-4-1-fast-reasoning"},
-			Credentials: []CredentialConfig{{APIKey: "k"}},
-		},
+			providers := &Registry{cfg: Config{}}
+			providers.cfg.Providers = map[string]ProviderInstanceConfig{
+				"namelens-offline": {
+					Enabled:     true,
+					AIProvider:  "custom-offline",
+					Models:      map[string]string{"default": "offline-model"},
+					Credentials: []CredentialConfig{{APIKey: "k"}},
+				},
+				"namelens-xai": {
+					Enabled:     true,
+					AIProvider:  "xai",
+					Models:      map[string]string{"default": "grok-4-1-fast-reasoning"},
+					Credentials: []CredentialConfig{{APIKey: "k"}},
+				},
+			}
+			providers.cfg.DefaultProvider = "namelens-offline"
+			providers.drivers = map[string]driver.Driver{"namelens-offline:p0": drv}
+
+			promptDef := &prompt.Prompt{Config: prompt.Config{
+				Slug:           tc.slug,
+				SystemTemplate: "sys",
+				UserTemplate:   "{{name}}",
+				Input: prompt.InputSpec{
+					RequiredVariables: []string{"name"},
+				},
+				Tools:          []prompt.ToolConfig{{Type: tc.toolType}},
+				ResponseSchema: map[string]any{"$ref": "ailink/v0/short-domain-finder-response"},
+			}}
+			svc := &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}
+
+			resp, err := svc.Generate(context.Background(), GenerateRequest{
+				PromptSlug: tc.slug,
+				Variables:  map[string]string{"name": "qswrangler"},
+				UseTools:   true,
+			})
+			require.Nil(t, resp)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), `requires web_search tool support`)
+			require.Contains(t, err.Error(), `selected provider "namelens-offline"`)
+			require.Contains(t, err.Error(), `use --provider namelens-xai`)
+			require.Nil(t, drv.req, "request should fail before provider call")
+		})
 	}
-	providers.cfg.DefaultProvider = "namelens-anthropic"
-	providers.drivers = map[string]driver.Driver{"namelens-anthropic:p0": drv}
 
-	promptDef := &prompt.Prompt{Config: prompt.Config{
-		Slug:           "short-domain-finder",
-		SystemTemplate: "sys",
-		UserTemplate:   "{{name}}",
-		Input: prompt.InputSpec{
-			RequiredVariables: []string{"name"},
-		},
-		Tools:          []prompt.ToolConfig{{Type: "web_search"}},
-		ResponseSchema: map[string]any{"$ref": "ailink/v0/short-domain-finder-response"},
-	}}
-	svc := &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}
+	// x_search-only required-search prompt must also be rejected on Anthropic (no web source).
+	t.Run("x_search-only rejected on anthropic in Search and Generate", func(t *testing.T) {
+		drv := &recordingDriver{name: "anthropic"}
+		providers := &Registry{cfg: Config{DefaultProvider: "namelens-anthropic"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"namelens-anthropic": {Enabled: true, AIProvider: "anthropic", Models: map[string]string{"default": "claude-sonnet-4-6"}, Credentials: []CredentialConfig{{APIKey: "k"}}},
+			"namelens-xai":       {Enabled: true, AIProvider: "xai", Models: map[string]string{"default": "grok-4-1-fast-reasoning"}, Credentials: []CredentialConfig{{APIKey: "k"}}},
+		}
+		providers.drivers = map[string]driver.Driver{"namelens-anthropic:p0": drv}
+		promptDef := &prompt.Prompt{Config: prompt.Config{
+			Slug:           "short-domain-finder",
+			SystemTemplate: "sys",
+			UserTemplate:   "{{name}}",
+			Input:          prompt.InputSpec{RequiredVariables: []string{"name"}},
+			Tools:          []prompt.ToolConfig{{Type: " X_SEARCH "}},
+			ResponseSchema: map[string]any{"$ref": "ailink/v0/short-domain-finder-response"},
+		}}
+		svc := &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}
 
-	resp, err := svc.Generate(context.Background(), GenerateRequest{
-		PromptSlug: "short-domain-finder",
-		Variables:  map[string]string{"name": "qswrangler"},
-		UseTools:   true,
+		_, err := svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "short-domain-finder", UseTools: true})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "requires web_search tool support")
+		require.Nil(t, drv.req)
+
+		_, err = svc.Generate(context.Background(), GenerateRequest{PromptSlug: "short-domain-finder", Variables: map[string]string{"name": "test"}, UseTools: true})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "requires web_search tool support")
+		require.Nil(t, drv.req)
 	})
-	require.Nil(t, resp)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), `prompt "short-domain-finder" requires web_search tool support`)
-	require.Contains(t, err.Error(), `selected provider "namelens-anthropic"`)
-	require.Contains(t, err.Error(), `use --provider namelens-xai`)
-	require.Nil(t, drv.req, "request should fail before provider call")
 }
 
 type stubPromptRegistry struct {

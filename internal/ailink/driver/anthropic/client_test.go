@@ -193,7 +193,7 @@ func TestClientHandlesMaxTokens(t *testing.T) {
 			"role": "assistant",
 			"content": [{"type": "text", "text": "ok"}],
 			"model": "claude-3-haiku-20240307",
-			"stop_reason": "max_tokens"
+			"stop_reason": "end_turn"
 		}`))
 	}))
 	defer server.Close()
@@ -211,7 +211,7 @@ func TestClientHandlesMaxTokens(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	require.Equal(t, "length", resp.FinishReason)
+	require.Equal(t, "stop", resp.FinishReason)
 }
 
 func TestClientName(t *testing.T) {
@@ -222,9 +222,279 @@ func TestClientName(t *testing.T) {
 func TestClientCapabilities(t *testing.T) {
 	client := NewClient("", "key")
 	caps := client.Capabilities()
-	require.False(t, caps.SupportsTools)
+	require.True(t, caps.SupportsTools)
 	require.False(t, caps.SupportsImages) // Claude doesn't generate images
 	require.False(t, caps.SupportsStreaming)
+}
+
+func TestClientSendsWebSearchToolAndParsesInterleavedBlocks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/messages", r.URL.Path)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(body, &payload))
+		tools, ok := payload["tools"].([]any)
+		require.True(t, ok, "expected tools array in Anthropic request")
+		require.Len(t, tools, 1)
+		tool0 := tools[0].(map[string]any)
+		require.Equal(t, "web_search_20250305", tool0["type"])
+		require.Equal(t, "web_search", tool0["name"])
+		require.Equal(t, float64(3), tool0["max_uses"])
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "msg_ws_1",
+			"type": "message",
+			"role": "assistant",
+			"stop_reason": "end_turn",
+			"content": [
+				{"type": "text", "text": "Searching for {draft} info..."},
+				{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "fulrun"}},
+				{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+				{"type": "text", "text": "{\"summary\":\"conflict found\",\"risk_level\":\"high\"}"}
+			],
+			"usage": {"input_tokens": 100, "output_tokens": 50}
+		}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "test-key")
+	client.HTTPClient = server.Client()
+	resp, err := client.Complete(context.Background(), &driver.Request{
+		Model:            "claude-sonnet-4-6",
+		Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check fulrun"}}}},
+		SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}, {Type: "x"}}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, "stop", resp.FinishReason)
+	require.Len(t, resp.Content, 1)
+	require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
+}
+
+func TestClientRejectsNonTerminalStopReasons(t *testing.T) {
+	cases := []struct {
+		name       string
+		stopReason string
+		wantErr    string
+	}{
+		{name: "empty stop_reason", stopReason: "", wantErr: "stop_reason="},
+		{name: "refusal", stopReason: "refusal", wantErr: "refused"},
+		{name: "pause_turn with valid json", stopReason: "pause_turn", wantErr: "stop_reason=pause_turn"},
+		{name: "max_tokens with valid json", stopReason: "max_tokens", wantErr: "stop_reason=max_tokens"},
+		{name: "context window exceeded", stopReason: "model_context_window_exceeded", wantErr: "stop_reason=model_context_window_exceeded"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","stop_reason":"` + tc.stopReason + `","content":[{"type":"text","text":"{\"summary\":\"partial\"}"}]}`))
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, "test-key")
+			client.HTTPClient = server.Client()
+			_, err := client.Complete(context.Background(), &driver.Request{
+				Model:    "claude-sonnet-4-6",
+				Messages: []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "hi"}}}},
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestClientIgnoresTrailingHarmlessBracedProseAfterValidAnswer(t *testing.T) {
+	for _, trailing := range []string{
+		"References use {draft} notation.",
+		"Malformed note {not: valid json}",
+	} {
+		resp, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "text", Text: `{"summary":"real answer","risk_level":"low"}`},
+				{Type: "text", Text: trailing},
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, `{"summary":"real answer","risk_level":"low"}`, resp.Content[0].Text)
+	}
+}
+
+func TestClientRejectsMalformedFinalJSONAfterEarlierValidJSON(t *testing.T) {
+	for _, malformed := range []string{
+		`{"summary":"truncated`,
+		`{"summary": broken}`,
+		"```json\n{\"summary\": broken}\n```",
+		"Final answer:\n{\"summary\": broken}",
+		"Final answer:\n{\"summary\":\"truncated",
+	} {
+		_, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "text", Text: `{"summary":"earlier assessment","risk_level":"low"}`},
+				{Type: "text", Text: malformed},
+			},
+		})
+		require.Error(t, err, "expected error for malformed final block: %s", malformed)
+		require.Contains(t, err.Error(), "malformed JSON")
+	}
+}
+
+func TestClientFailsClosedOnAmbiguousMultipleJSONObjects(t *testing.T) {
+	cases := []struct {
+		name   string
+		blocks []responseContentBlock
+	}{
+		{
+			name: "leading quoted hit plus assessment in one block",
+			blocks: []responseContentBlock{
+				{Type: "text", Text: "Top hit: {\"title\":\"Fulrun\",\"summary\":\"A product\"}\n{\"summary\":\"conflict found\",\"risk_level\":\"high\"}"},
+			},
+		},
+		{
+			name: "assessment plus trailing quoted hit in one block",
+			blocks: []responseContentBlock{
+				{Type: "text", Text: "{\"summary\":\"conflict found\",\"risk_level\":\"high\"}\nSearch hit: {\"title\":\"Fulrun\",\"summary\":\"A product\"}"},
+			},
+		},
+		{
+			name: "earlier assessment plus prose-prefixed correction across blocks",
+			blocks: []responseContentBlock{
+				{Type: "text", Text: `{"summary":"earlier assessment","risk_level":"low"}`},
+				{Type: "text", Text: `Final answer: {"summary":"conflict found"}`},
+			},
+		},
+		{
+			name: "multiple non-assessment objects",
+			blocks: []responseContentBlock{
+				{Type: "text", Text: "{\"title\":\"A\",\"summary\":\"hit 1\"}\n{\"title\":\"B\",\"summary\":\"hit 2\"}"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := toDriverResponse(&messagesResponse{
+				StopReason: "end_turn",
+				Content:    tc.blocks,
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "ambiguous multiple JSON objects")
+		})
+	}
+
+	// Valid fenced JSON followed by malformed trailing JSON -> fails closed.
+	_, err := toDriverResponse(&messagesResponse{
+		StopReason: "end_turn",
+		Content: []responseContentBlock{
+			{Type: "text", Text: "```json\n{\"summary\":\"draft\"}\n```\nFinal: {\"summary\": broken}"},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "malformed JSON")
+
+	// Three-block layout: valid earlier block, malformed prose-prefixed middle block, harmless trailing prose -> fails closed.
+	_, err = toDriverResponse(&messagesResponse{
+		StopReason: "end_turn",
+		Content: []responseContentBlock{
+			{Type: "text", Text: `{"summary":"earlier","risk_level":"low"}`},
+			{Type: "text", Text: "Final answer:\n{\"summary\": broken}"},
+			{Type: "text", Text: "End of report."},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "malformed JSON")
+}
+
+func TestClientRejectsWebSearchToolResultError(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name: "too_many_requests",
+			body: `{
+				"id": "msg_ws_err",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "fulrun"}},
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": {"type": "web_search_tool_result_error", "error_code": "too_many_requests"}},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: too_many_requests",
+		},
+		{
+			name: "max_uses_exceeded even after prior empty result",
+			body: `{
+				"id": "msg_ws_max",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_2", "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: max_uses_exceeded",
+		},
+		{
+			name: "malformed null result content",
+			body: `{
+				"id": "msg_ws_null",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": null},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: empty_result_content",
+		},
+		{
+			name: "malformed array element in result content",
+			body: `{
+				"id": "msg_ws_elem",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [null]},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: malformed_result_item",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, "test-key")
+			client.HTTPClient = server.Client()
+			_, err := client.Complete(context.Background(), &driver.Request{
+				Model:            "claude-sonnet-4-6",
+				Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check fulrun"}}}},
+				SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }
 
 func TestBuildMessagesRequestValidation(t *testing.T) {

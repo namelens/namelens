@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -22,8 +23,14 @@ type messagesResponse struct {
 
 // responseContentBlock represents a content block in the response.
 type responseContentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
+	Type    string          `json:"type"`
+	Text    string          `json:"text,omitempty"`
+	Content json.RawMessage `json:"content,omitempty"`
+}
+
+type webSearchToolResultError struct {
+	Type      string `json:"type"`
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 // usage contains token usage statistics.
@@ -38,26 +45,48 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 		return nil, fmt.Errorf("empty response")
 	}
 
-	// Extract text content from response blocks
+	reason := strings.TrimSpace(resp.StopReason)
+	if reason == "refusal" {
+		return nil, fmt.Errorf("model refused request")
+	}
+	if reason != "end_turn" && reason != "stop_sequence" {
+		return nil, fmt.Errorf("response did not complete: stop_reason=%s", reason)
+	}
+
+	// Inspect server-side web_search_tool_result blocks for execution errors or
+	// malformed content, and locate the final text segment after the last server
+	// tool interaction.
+	lastToolIdx := -1
+	var searchErrors []string
+	for i, block := range resp.Content {
+		switch block.Type {
+		case "server_tool_use":
+			lastToolIdx = i
+		case "web_search_tool_result":
+			lastToolIdx = i
+			if err := validateWebSearchToolResult(block.Content); err != nil {
+				searchErrors = append(searchErrors, err.Error())
+			}
+		}
+	}
+	if len(searchErrors) > 0 {
+		return nil, fmt.Errorf("web_search tool failed: %s", strings.Join(searchErrors, ", "))
+	}
+
+	// Extract text blocks only from the final segment after any server tool calls
+	// so pre-search narration or provisional JSON cannot masquerade as the final answer.
 	var textParts []string
-	for _, block := range resp.Content {
-		if block.Type == "text" && block.Text != "" {
+	for i := lastToolIdx + 1; i < len(resp.Content); i++ {
+		block := resp.Content[i]
+		if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
 			textParts = append(textParts, block.Text)
 		}
 	}
 
-	// Combine all text blocks
-	var text string
-	if len(textParts) > 0 {
-		text = textParts[0]
-		for i := 1; i < len(textParts); i++ {
-			text += "\n" + textParts[i]
-		}
+	text, err := selectFinalJSONText(textParts)
+	if err != nil {
+		return nil, err
 	}
-
-	// Extract JSON from response text. Anthropic may include additional text
-	// (e.g., tool call hallucinations) before or around the JSON block.
-	text = extractJSON(text)
 
 	response := &driver.Response{
 		Content: []content.ContentBlock{
@@ -75,6 +104,128 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 	}
 
 	return response, nil
+}
+
+type webSearchResultItem struct {
+	Type string `json:"type"`
+}
+
+func validateWebSearchToolResult(raw json.RawMessage) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return fmt.Errorf("empty_result_content")
+	}
+	var errObj webSearchToolResultError
+	if json.Unmarshal(raw, &errObj) == nil && errObj.Type == "web_search_tool_result_error" {
+		code := strings.TrimSpace(errObj.ErrorCode)
+		if code == "" {
+			code = "unknown"
+		}
+		return fmt.Errorf("%s", code)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return fmt.Errorf("malformed_result_content")
+	}
+	// Empty arrays [] are valid (a search query for a novel name may return zero hits),
+	// but every present element must be a valid web_search_result object.
+	for _, elem := range items {
+		var item webSearchResultItem
+		if err := json.Unmarshal(elem, &item); err != nil || item.Type != "web_search_result" {
+			return fmt.Errorf("malformed_result_item")
+		}
+	}
+	return nil
+}
+
+type jsonCandidate struct {
+	raw string
+}
+
+// selectFinalJSONText extracts the final JSON payload from joined post-tool text
+// blocks in a single full-text scan:
+//   - Scans the entire post-tool text (including past any closing code fences)
+//   - Fails closed if any JSON-like object (containing '"') is malformed or truncated
+//   - Fails closed if multiple valid JSON objects appear in the post-tool text
+//     (preventing stale draft fallback or quoted search snippets from being
+//     silently selected as the structured response)
+//   - Returns the single valid JSON object when exactly one is present.
+func selectFinalJSONText(textParts []string) (string, error) {
+	if len(textParts) == 0 {
+		return "", nil
+	}
+	joined := strings.Join(textParts, "\n")
+	candidates, malformed := scanJSONCandidates(joined)
+	if malformed {
+		return "", fmt.Errorf("malformed JSON in response")
+	}
+	if len(candidates) == 0 {
+		return extractJSON(joined), nil
+	}
+	if len(candidates) > 1 {
+		return "", fmt.Errorf("ambiguous multiple JSON objects in response (%d found)", len(candidates))
+	}
+	return candidates[0].raw, nil
+}
+
+// scanJSONCandidates scans the entire text for top-level JSON objects without
+// short-circuiting on code fences. Harmless braced prose like "{draft}" is
+// ignored, while any malformed/truncated object containing '"' sets malformed=true.
+func scanJSONCandidates(text string) (candidates []jsonCandidate, malformed bool) {
+	depth := 0
+	objStart := -1
+	inString := false
+	escape := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if objStart == -1 {
+			if ch == '{' {
+				objStart = i
+				depth = 1
+				inString = false
+				escape = false
+			}
+			continue
+		}
+		if escape {
+			escape = false
+			continue
+		}
+		if ch == '\\' && inString {
+			escape = true
+			continue
+		}
+		if ch == '"' {
+			inString = !inString
+			continue
+		}
+		if inString {
+			continue
+		}
+		switch ch {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				candidate := text[objStart : i+1]
+				if json.Valid([]byte(candidate)) {
+					candidates = append(candidates, jsonCandidate{raw: candidate})
+				} else if looksLikeJSONAttempt(candidate) {
+					malformed = true
+				}
+				objStart = -1
+			}
+		}
+	}
+	if objStart != -1 && looksLikeJSONAttempt(text[objStart:]) {
+		malformed = true
+	}
+	return candidates, malformed
+}
+
+func looksLikeJSONAttempt(s string) bool {
+	return strings.Contains(s, `"`)
 }
 
 // extractJSON finds and extracts JSON content from response text.
