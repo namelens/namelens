@@ -53,39 +53,24 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 		return nil, fmt.Errorf("response did not complete: stop_reason=%s", reason)
 	}
 
-	// Inspect server-side web_search_tool_result blocks for execution errors and
-	// locate the final text segment after the last server tool interaction.
+	// Inspect server-side web_search_tool_result blocks for execution errors or
+	// malformed content, and locate the final text segment after the last server
+	// tool interaction.
 	lastToolIdx := -1
-	succeededSearches := 0
 	var searchErrors []string
-	var maxUsesErrors []string
 	for i, block := range resp.Content {
 		switch block.Type {
 		case "server_tool_use":
 			lastToolIdx = i
 		case "web_search_tool_result":
 			lastToolIdx = i
-			var errObj webSearchToolResultError
-			if len(block.Content) > 0 && json.Unmarshal(block.Content, &errObj) == nil && errObj.Type == "web_search_tool_result_error" {
-				code := strings.TrimSpace(errObj.ErrorCode)
-				if code == "" {
-					code = "unknown"
-				}
-				if code == "max_uses_exceeded" {
-					maxUsesErrors = append(maxUsesErrors, code)
-				} else {
-					searchErrors = append(searchErrors, code)
-				}
-			} else {
-				succeededSearches++
+			if err := validateWebSearchToolResult(block.Content); err != nil {
+				searchErrors = append(searchErrors, err.Error())
 			}
 		}
 	}
 	if len(searchErrors) > 0 {
 		return nil, fmt.Errorf("web_search tool failed: %s", strings.Join(searchErrors, ", "))
-	}
-	if len(maxUsesErrors) > 0 && succeededSearches == 0 {
-		return nil, fmt.Errorf("web_search tool failed: %s", strings.Join(maxUsesErrors, ", "))
 	}
 
 	// Extract text blocks only from the final segment after any server tool calls
@@ -121,28 +106,59 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 	return response, nil
 }
 
+func validateWebSearchToolResult(raw json.RawMessage) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return fmt.Errorf("empty_result_content")
+	}
+	var errObj webSearchToolResultError
+	if json.Unmarshal(raw, &errObj) == nil && errObj.Type == "web_search_tool_result_error" {
+		code := strings.TrimSpace(errObj.ErrorCode)
+		if code == "" {
+			code = "unknown"
+		}
+		return fmt.Errorf("%s", code)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return fmt.Errorf("malformed_result_content")
+	}
+	return nil
+}
+
 // selectFinalJSONText extracts the final JSON payload from post-tool text blocks.
-// It fails closed if a trailing block clearly attempts to emit JSON that is
-// malformed, prefers standalone JSON/fenced-JSON blocks over inline prose
-// snippets, and avoids falling back to earlier blocks over a broken final answer.
+// It fails closed on malformed or truncated JSON attempts (including prose-prefixed
+// final answers), prefers the last standalone JSON/fenced-JSON block over inline
+// prose snippets, and picks the last valid JSON object within a single block so
+// leading quoted search hits cannot override the final assessment.
 func selectFinalJSONText(textParts []string) (string, error) {
 	if len(textParts) == 0 {
 		return "", nil
 	}
 	if len(textParts) == 1 {
+		valid, malformed := scanJSONObjects(textParts[0])
+		if malformed {
+			return "", fmt.Errorf("malformed JSON in response block")
+		}
+		if len(valid) > 0 {
+			return valid[len(valid)-1], nil
+		}
 		return extractJSON(textParts[0]), nil
 	}
 
-	// Check the last block first: if it looks like a standalone JSON attempt
-	// (starts with '{' or contains a ```json fence) but is malformed, fail closed
-	// rather than silently falling back to an earlier assessment block.
+	// Check the last block first: if it contains a malformed or truncated JSON
+	// attempt (standalone or prose-prefixed), fail closed rather than silently
+	// falling back to an earlier assessment block.
 	last := strings.TrimSpace(textParts[len(textParts)-1])
+	lastValid, lastMalformed := scanJSONObjects(last)
+	if lastMalformed {
+		return "", fmt.Errorf("malformed JSON in final response block")
+	}
 	if looksLikeStandaloneJSONAttempt(last) {
-		candidate := extractJSON(last)
-		if !strings.HasPrefix(candidate, "{") || !json.Valid([]byte(candidate)) {
+		if len(lastValid) == 0 {
 			return "", fmt.Errorf("malformed JSON in final response block")
 		}
-		return candidate, nil
+		return lastValid[len(lastValid)-1], nil
 	}
 
 	// Prefer the last standalone JSON (or ```json fenced) block so trailing prose
@@ -152,21 +168,99 @@ func selectFinalJSONText(textParts []string) (string, error) {
 		if !looksLikeStandaloneJSONAttempt(trimmed) {
 			continue
 		}
-		candidate := extractJSON(trimmed)
-		if strings.HasPrefix(candidate, "{") && json.Valid([]byte(candidate)) {
-			return candidate, nil
+		valid, malformed := scanJSONObjects(trimmed)
+		if malformed || len(valid) == 0 {
+			return "", fmt.Errorf("malformed JSON in response block")
 		}
-		return "", fmt.Errorf("malformed JSON in response block")
+		return valid[len(valid)-1], nil
 	}
 
-	// Fallback: scan backward for any valid JSON object, then joined text.
+	// Fallback: scan backward for the last valid JSON object, then joined text.
 	for i := len(textParts) - 1; i >= 0; i-- {
-		candidate := extractJSON(textParts[i])
-		if strings.HasPrefix(candidate, "{") && json.Valid([]byte(candidate)) {
-			return candidate, nil
+		valid, malformed := scanJSONObjects(textParts[i])
+		if malformed {
+			return "", fmt.Errorf("malformed JSON in response block")
+		}
+		if len(valid) > 0 {
+			return valid[len(valid)-1], nil
 		}
 	}
 	return extractJSON(strings.Join(textParts, "\n")), nil
+}
+
+// scanJSONObjects scans text for top-level JSON objects (preferring the last
+// ```json fenced block when present). It returns all valid JSON objects in order
+// and reports malformed=true if a JSON-like object (containing '"' or unclosed
+// '{"') fails JSON validation. Harmless braced prose like "{draft}" is ignored.
+func scanJSONObjects(text string) (valid []string, malformed bool) {
+	trimmed := strings.TrimSpace(text)
+	if idx := strings.LastIndex(trimmed, "```json"); idx != -1 {
+		start := idx + len("```json")
+		rest := trimmed[start:]
+		if end := strings.Index(rest, "```"); end != -1 {
+			inner := strings.TrimSpace(rest[:end])
+			if strings.HasPrefix(inner, "{") && json.Valid([]byte(inner)) {
+				return []string{inner}, false
+			}
+			return nil, true
+		}
+		return nil, true
+	}
+
+	depth := 0
+	objStart := -1
+	inString := false
+	escape := false
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if objStart == -1 {
+			if ch == '{' {
+				objStart = i
+				depth = 1
+				inString = false
+				escape = false
+			}
+			continue
+		}
+		if escape {
+			escape = false
+			continue
+		}
+		if ch == '\\' && inString {
+			escape = true
+			continue
+		}
+		if ch == '"' {
+			inString = !inString
+			continue
+		}
+		if inString {
+			continue
+		}
+		switch ch {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				candidate := trimmed[objStart : i+1]
+				if json.Valid([]byte(candidate)) {
+					valid = append(valid, candidate)
+				} else if looksLikeJSONAttempt(candidate) {
+					malformed = true
+				}
+				objStart = -1
+			}
+		}
+	}
+	if objStart != -1 && looksLikeJSONAttempt(trimmed[objStart:]) {
+		malformed = true
+	}
+	return valid, malformed
+}
+
+func looksLikeJSONAttempt(s string) bool {
+	return strings.Contains(s, `"`)
 }
 
 func looksLikeStandaloneJSONAttempt(trimmed string) bool {

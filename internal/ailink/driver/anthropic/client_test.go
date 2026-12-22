@@ -330,6 +330,8 @@ func TestClientRejectsMalformedFinalJSONAfterEarlierValidJSON(t *testing.T) {
 		`{"summary":"truncated`,
 		`{"summary": broken}`,
 		"```json\n{\"summary\": broken}\n```",
+		"Final answer:\n{\"summary\": broken}",
+		"Final answer:\n{\"summary\":\"truncated",
 	} {
 		_, err := toDriverResponse(&messagesResponse{
 			StopReason: "end_turn",
@@ -338,37 +340,102 @@ func TestClientRejectsMalformedFinalJSONAfterEarlierValidJSON(t *testing.T) {
 				{Type: "text", Text: malformed},
 			},
 		})
-		require.Error(t, err)
+		require.Error(t, err, "expected error for malformed final block: %s", malformed)
 		require.Contains(t, err.Error(), "malformed JSON")
 	}
 }
 
-func TestClientRejectsWebSearchToolResultError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"id": "msg_ws_err",
-			"type": "message",
-			"role": "assistant",
-			"stop_reason": "end_turn",
-			"content": [
-				{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "fulrun"}},
-				{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": {"type": "web_search_tool_result_error", "error_code": "too_many_requests"}},
-				{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
-			]
-		}`))
-	}))
-	defer server.Close()
+func TestClientSingleBlockPicksLastValidJSONAndRejectsTrailingMalformedJSON(t *testing.T) {
+	resp, err := toDriverResponse(&messagesResponse{
+		StopReason: "end_turn",
+		Content: []responseContentBlock{
+			{Type: "text", Text: "Top hit: {\"title\":\"Fulrun\",\"summary\":\"A product\"}\n{\"summary\":\"conflict found\",\"risk_level\":\"high\"}"},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
 
-	client := NewClient(server.URL, "test-key")
-	client.HTTPClient = server.Client()
-	_, err := client.Complete(context.Background(), &driver.Request{
-		Model:            "claude-sonnet-4-6",
-		Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check fulrun"}}}},
-		SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+	_, err = toDriverResponse(&messagesResponse{
+		StopReason: "end_turn",
+		Content: []responseContentBlock{
+			{Type: "text", Text: "{\"summary\":\"draft\"}\nFinal: {\"summary\": broken}"},
+		},
 	})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "web_search tool failed: too_many_requests")
+	require.Contains(t, err.Error(), "malformed JSON")
+}
+
+func TestClientRejectsWebSearchToolResultError(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name: "too_many_requests",
+			body: `{
+				"id": "msg_ws_err",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "fulrun"}},
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": {"type": "web_search_tool_result_error", "error_code": "too_many_requests"}},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: too_many_requests",
+		},
+		{
+			name: "max_uses_exceeded even after prior empty result",
+			body: `{
+				"id": "msg_ws_max",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_2", "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: max_uses_exceeded",
+		},
+		{
+			name: "malformed null result content",
+			body: `{
+				"id": "msg_ws_null",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": null},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: empty_result_content",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, "test-key")
+			client.HTTPClient = server.Client()
+			_, err := client.Complete(context.Background(), &driver.Request{
+				Model:            "claude-sonnet-4-6",
+				Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check fulrun"}}}},
+				SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }
 
 func TestBuildMessagesRequestValidation(t *testing.T) {
