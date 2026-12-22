@@ -345,7 +345,8 @@ func TestClientRejectsMalformedFinalJSONAfterEarlierValidJSON(t *testing.T) {
 	}
 }
 
-func TestClientSingleBlockPicksLastValidJSONAndRejectsTrailingMalformedJSON(t *testing.T) {
+func TestClientSingleBlockPicksStandaloneAndLastValidJSONAndRejectsMalformed(t *testing.T) {
+	// Leading inline quoted hit followed by standalone assessment -> assessment wins.
 	resp, err := toDriverResponse(&messagesResponse{
 		StopReason: "end_turn",
 		Content: []responseContentBlock{
@@ -355,10 +356,33 @@ func TestClientSingleBlockPicksLastValidJSONAndRejectsTrailingMalformedJSON(t *t
 	require.NoError(t, err)
 	require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
 
+	// Standalone assessment followed by trailing inline quoted hit in the SAME block -> assessment wins.
+	resp, err = toDriverResponse(&messagesResponse{
+		StopReason: "end_turn",
+		Content: []responseContentBlock{
+			{Type: "text", Text: "{\"summary\":\"conflict found\",\"risk_level\":\"high\"}\nSearch hit: {\"title\":\"Fulrun\",\"summary\":\"A product\"}"},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
+
+	// Valid fenced JSON followed by malformed trailing JSON -> fails closed.
 	_, err = toDriverResponse(&messagesResponse{
 		StopReason: "end_turn",
 		Content: []responseContentBlock{
-			{Type: "text", Text: "{\"summary\":\"draft\"}\nFinal: {\"summary\": broken}"},
+			{Type: "text", Text: "```json\n{\"summary\":\"draft\"}\n```\nFinal: {\"summary\": broken}"},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "malformed JSON")
+
+	// Three-block layout: valid earlier block, malformed prose-prefixed middle block, harmless trailing prose -> fails closed.
+	_, err = toDriverResponse(&messagesResponse{
+		StopReason: "end_turn",
+		Content: []responseContentBlock{
+			{Type: "text", Text: `{"summary":"earlier","risk_level":"low"}`},
+			{Type: "text", Text: "Final answer:\n{\"summary\": broken}"},
+			{Type: "text", Text: "End of report."},
 		},
 	})
 	require.Error(t, err)
@@ -414,6 +438,20 @@ func TestClientRejectsWebSearchToolResultError(t *testing.T) {
 				]
 			}`,
 			wantErr: "web_search tool failed: empty_result_content",
+		},
+		{
+			name: "malformed array element in result content",
+			body: `{
+				"id": "msg_ws_elem",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [null]},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: malformed_result_item",
 		},
 	}
 

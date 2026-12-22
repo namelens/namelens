@@ -106,6 +106,10 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 	return response, nil
 }
 
+type webSearchResultItem struct {
+	Type string `json:"type"`
+}
+
 func validateWebSearchToolResult(raw json.RawMessage) error {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -123,96 +127,59 @@ func validateWebSearchToolResult(raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return fmt.Errorf("malformed_result_content")
 	}
+	// Empty arrays [] are valid (a search query for a novel name may return zero hits),
+	// but every present element must be a valid web_search_result object.
+	for _, elem := range items {
+		var item webSearchResultItem
+		if err := json.Unmarshal(elem, &item); err != nil || item.Type != "web_search_result" {
+			return fmt.Errorf("malformed_result_item")
+		}
+	}
 	return nil
 }
 
-// selectFinalJSONText extracts the final JSON payload from post-tool text blocks.
-// It fails closed on malformed or truncated JSON attempts (including prose-prefixed
-// final answers), prefers the last standalone JSON/fenced-JSON block over inline
-// prose snippets, and picks the last valid JSON object within a single block so
-// leading quoted search hits cannot override the final assessment.
+type jsonCandidate struct {
+	raw        string
+	standalone bool
+}
+
+// selectFinalJSONText extracts the final JSON payload from joined post-tool text
+// blocks in a single full-text scan:
+//   - Scans the entire post-tool text (including past any closing code fences)
+//   - Fails closed if any JSON-like object (containing '"') is malformed or truncated
+//   - Prefers the last standalone JSON object (beginning its line) over inline
+//     quoted JSON snippets embedded in prose, consistently across single-block
+//     and multi-block responses.
 func selectFinalJSONText(textParts []string) (string, error) {
 	if len(textParts) == 0 {
 		return "", nil
 	}
-	if len(textParts) == 1 {
-		valid, malformed := scanJSONObjects(textParts[0])
-		if malformed {
-			return "", fmt.Errorf("malformed JSON in response block")
-		}
-		if len(valid) > 0 {
-			return valid[len(valid)-1], nil
-		}
-		return extractJSON(textParts[0]), nil
+	joined := strings.Join(textParts, "\n")
+	candidates, malformed := scanJSONCandidates(joined)
+	if malformed {
+		return "", fmt.Errorf("malformed JSON in response")
 	}
-
-	// Check the last block first: if it contains a malformed or truncated JSON
-	// attempt (standalone or prose-prefixed), fail closed rather than silently
-	// falling back to an earlier assessment block.
-	last := strings.TrimSpace(textParts[len(textParts)-1])
-	lastValid, lastMalformed := scanJSONObjects(last)
-	if lastMalformed {
-		return "", fmt.Errorf("malformed JSON in final response block")
-	}
-	if looksLikeStandaloneJSONAttempt(last) {
-		if len(lastValid) == 0 {
-			return "", fmt.Errorf("malformed JSON in final response block")
-		}
-		return lastValid[len(lastValid)-1], nil
-	}
-
-	// Prefer the last standalone JSON (or ```json fenced) block so trailing prose
-	// containing inline quoted JSON objects cannot override the assessment.
-	for i := len(textParts) - 1; i >= 0; i-- {
-		trimmed := strings.TrimSpace(textParts[i])
-		if !looksLikeStandaloneJSONAttempt(trimmed) {
-			continue
-		}
-		valid, malformed := scanJSONObjects(trimmed)
-		if malformed || len(valid) == 0 {
-			return "", fmt.Errorf("malformed JSON in response block")
-		}
-		return valid[len(valid)-1], nil
-	}
-
-	// Fallback: scan backward for the last valid JSON object, then joined text.
-	for i := len(textParts) - 1; i >= 0; i-- {
-		valid, malformed := scanJSONObjects(textParts[i])
-		if malformed {
-			return "", fmt.Errorf("malformed JSON in response block")
-		}
-		if len(valid) > 0 {
-			return valid[len(valid)-1], nil
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if candidates[i].standalone {
+			return candidates[i].raw, nil
 		}
 	}
-	return extractJSON(strings.Join(textParts, "\n")), nil
+	if len(candidates) > 0 {
+		return candidates[len(candidates)-1].raw, nil
+	}
+	return extractJSON(joined), nil
 }
 
-// scanJSONObjects scans text for top-level JSON objects (preferring the last
-// ```json fenced block when present). It returns all valid JSON objects in order
-// and reports malformed=true if a JSON-like object (containing '"' or unclosed
-// '{"') fails JSON validation. Harmless braced prose like "{draft}" is ignored.
-func scanJSONObjects(text string) (valid []string, malformed bool) {
-	trimmed := strings.TrimSpace(text)
-	if idx := strings.LastIndex(trimmed, "```json"); idx != -1 {
-		start := idx + len("```json")
-		rest := trimmed[start:]
-		if end := strings.Index(rest, "```"); end != -1 {
-			inner := strings.TrimSpace(rest[:end])
-			if strings.HasPrefix(inner, "{") && json.Valid([]byte(inner)) {
-				return []string{inner}, false
-			}
-			return nil, true
-		}
-		return nil, true
-	}
-
+// scanJSONCandidates scans the entire text for top-level JSON objects without
+// short-circuiting on code fences. Harmless braced prose like "{draft}" is
+// ignored, while any malformed/truncated object containing '"' sets malformed=true.
+func scanJSONCandidates(text string) (candidates []jsonCandidate, malformed bool) {
 	depth := 0
 	objStart := -1
 	inString := false
 	escape := false
-	for i := 0; i < len(trimmed); i++ {
-		ch := trimmed[i]
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
 		if objStart == -1 {
 			if ch == '{' {
 				objStart = i
@@ -243,9 +210,12 @@ func scanJSONObjects(text string) (valid []string, malformed bool) {
 		case '}':
 			depth--
 			if depth == 0 {
-				candidate := trimmed[objStart : i+1]
+				candidate := text[objStart : i+1]
 				if json.Valid([]byte(candidate)) {
-					valid = append(valid, candidate)
+					candidates = append(candidates, jsonCandidate{
+						raw:        candidate,
+						standalone: isStandaloneOnLine(text, objStart),
+					})
 				} else if looksLikeJSONAttempt(candidate) {
 					malformed = true
 				}
@@ -253,20 +223,30 @@ func scanJSONObjects(text string) (valid []string, malformed bool) {
 			}
 		}
 	}
-	if objStart != -1 && looksLikeJSONAttempt(trimmed[objStart:]) {
+	if objStart != -1 && looksLikeJSONAttempt(text[objStart:]) {
 		malformed = true
 	}
-	return valid, malformed
+	return candidates, malformed
+}
+
+// isStandaloneOnLine reports whether the '{' at pos is preceded only by
+// horizontal whitespace since the start of its line.
+func isStandaloneOnLine(text string, pos int) bool {
+	for i := pos - 1; i >= 0; i-- {
+		switch text[i] {
+		case '\n', '\r':
+			return true
+		case ' ', '\t':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func looksLikeJSONAttempt(s string) bool {
 	return strings.Contains(s, `"`)
-}
-
-func looksLikeStandaloneJSONAttempt(trimmed string) bool {
-	return strings.HasPrefix(trimmed, "{") ||
-		strings.Contains(trimmed, "```json") ||
-		(strings.HasPrefix(trimmed, "```") && strings.Contains(trimmed, "{"))
 }
 
 // extractJSON finds and extracts JSON content from response text.
