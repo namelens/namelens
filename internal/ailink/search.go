@@ -397,8 +397,8 @@ func promptResponseSchemaRef(def *prompt.Prompt) string {
 
 func hasSearchTools(tools []prompt.ToolConfig) bool {
 	for _, tool := range tools {
-		switch strings.TrimSpace(tool.Type) {
-		case "web_search", "x_search", "live_search":
+		switch strings.ToLower(strings.TrimSpace(tool.Type)) {
+		case "web", "web_search", "x_search", "live_search", "web_search_preview", "web_search_20250305":
 			return true
 		}
 	}

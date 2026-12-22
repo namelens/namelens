@@ -221,49 +221,62 @@ func TestServiceOpenAIRewritesShippedDeepPromptAndOmitsJSONObjectForOpenSchemas(
 }
 
 func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testing.T) {
-	drv := &recordingDriver{name: "custom-offline"}
+	for _, tc := range []struct {
+		name     string
+		slug     string
+		toolType string
+	}{
+		{name: "web_search by slug", slug: "short-domain-finder", toolType: "web_search"},
+		{name: "web_search_20250305 by slug", slug: "short-domain-finder", toolType: "web_search_20250305"},
+		{name: "web_search_preview by schema ref", slug: "custom-finder", toolType: "web_search_preview"},
+		{name: "web alias by schema ref", slug: "custom-finder", toolType: "web"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := &recordingDriver{name: "custom-offline"}
 
-	providers := &Registry{cfg: Config{}}
-	providers.cfg.Providers = map[string]ProviderInstanceConfig{
-		"namelens-offline": {
-			Enabled:     true,
-			AIProvider:  "custom-offline",
-			Models:      map[string]string{"default": "offline-model"},
-			Credentials: []CredentialConfig{{APIKey: "k"}},
-		},
-		"namelens-xai": {
-			Enabled:     true,
-			AIProvider:  "xai",
-			Models:      map[string]string{"default": "grok-4-1-fast-reasoning"},
-			Credentials: []CredentialConfig{{APIKey: "k"}},
-		},
+			providers := &Registry{cfg: Config{}}
+			providers.cfg.Providers = map[string]ProviderInstanceConfig{
+				"namelens-offline": {
+					Enabled:     true,
+					AIProvider:  "custom-offline",
+					Models:      map[string]string{"default": "offline-model"},
+					Credentials: []CredentialConfig{{APIKey: "k"}},
+				},
+				"namelens-xai": {
+					Enabled:     true,
+					AIProvider:  "xai",
+					Models:      map[string]string{"default": "grok-4-1-fast-reasoning"},
+					Credentials: []CredentialConfig{{APIKey: "k"}},
+				},
+			}
+			providers.cfg.DefaultProvider = "namelens-offline"
+			providers.drivers = map[string]driver.Driver{"namelens-offline:p0": drv}
+
+			promptDef := &prompt.Prompt{Config: prompt.Config{
+				Slug:           tc.slug,
+				SystemTemplate: "sys",
+				UserTemplate:   "{{name}}",
+				Input: prompt.InputSpec{
+					RequiredVariables: []string{"name"},
+				},
+				Tools:          []prompt.ToolConfig{{Type: tc.toolType}},
+				ResponseSchema: map[string]any{"$ref": "ailink/v0/short-domain-finder-response"},
+			}}
+			svc := &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}
+
+			resp, err := svc.Generate(context.Background(), GenerateRequest{
+				PromptSlug: tc.slug,
+				Variables:  map[string]string{"name": "qswrangler"},
+				UseTools:   true,
+			})
+			require.Nil(t, resp)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), `requires web_search tool support`)
+			require.Contains(t, err.Error(), `selected provider "namelens-offline"`)
+			require.Contains(t, err.Error(), `use --provider namelens-xai`)
+			require.Nil(t, drv.req, "request should fail before provider call")
+		})
 	}
-	providers.cfg.DefaultProvider = "namelens-offline"
-	providers.drivers = map[string]driver.Driver{"namelens-offline:p0": drv}
-
-	promptDef := &prompt.Prompt{Config: prompt.Config{
-		Slug:           "short-domain-finder",
-		SystemTemplate: "sys",
-		UserTemplate:   "{{name}}",
-		Input: prompt.InputSpec{
-			RequiredVariables: []string{"name"},
-		},
-		Tools:          []prompt.ToolConfig{{Type: "web_search"}},
-		ResponseSchema: map[string]any{"$ref": "ailink/v0/short-domain-finder-response"},
-	}}
-	svc := &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}
-
-	resp, err := svc.Generate(context.Background(), GenerateRequest{
-		PromptSlug: "short-domain-finder",
-		Variables:  map[string]string{"name": "qswrangler"},
-		UseTools:   true,
-	})
-	require.Nil(t, resp)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), `prompt "short-domain-finder" requires web_search tool support`)
-	require.Contains(t, err.Error(), `selected provider "namelens-offline"`)
-	require.Contains(t, err.Error(), `use --provider namelens-xai`)
-	require.Nil(t, drv.req, "request should fail before provider call")
 }
 
 type stubPromptRegistry struct {
