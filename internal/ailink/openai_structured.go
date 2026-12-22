@@ -43,7 +43,10 @@ func isOpenAIUnsupportedSchemaError(err error) bool {
 	var perr *driver.ProviderError
 	if errors.As(err, &perr) && perr != nil && perr.StatusCode == 400 {
 		msg := strings.ToLower(perr.Message)
-		return strings.Contains(msg, "json_schema") || strings.Contains(msg, "response_format")
+		return strings.Contains(msg, "json_schema") ||
+			strings.Contains(msg, "response_format") ||
+			strings.Contains(msg, "text.format") ||
+			strings.Contains(msg, "invalid schema")
 	}
 	return false
 }
@@ -53,6 +56,12 @@ func fallbackToJSONObject(req *driver.Request) {
 		return
 	}
 	if req.ResponseFormat == nil {
+		return
+	}
+	// OpenAI's Responses API forbids combining web_search with json_object mode;
+	// clear ResponseFormat so the model returns JSON per the prompt instructions.
+	if req.SearchParameters != nil {
+		req.ResponseFormat = nil
 		return
 	}
 	req.ResponseFormat = &driver.ResponseFormat{Type: "json_object"}

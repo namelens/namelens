@@ -38,6 +38,118 @@ type contentBlock struct {
 	Text string `json:"text,omitempty"`
 }
 
+// responsesAPIRequest is for OpenAI's /v1/responses endpoint (used for web_search).
+type responsesAPIRequest struct {
+	Model           string                  `json:"model"`
+	Input           []responsesInputMessage `json:"input"`
+	Tools           []responsesTool         `json:"tools,omitempty"`
+	Text            *responsesTextInput     `json:"text,omitempty"`
+	Temperature     *float64                `json:"temperature,omitempty"`
+	MaxOutputTokens *int                    `json:"max_output_tokens,omitempty"`
+}
+
+type responsesInputMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type responsesTool struct {
+	Type string `json:"type"`
+}
+
+type responsesTextInput struct {
+	Format *responsesTextFormat `json:"format,omitempty"`
+}
+
+// responsesTextFormat uses the flat Responses API format where name/strict/schema
+// sit directly on format (unlike /v1/chat/completions response_format.json_schema).
+type responsesTextFormat struct {
+	Type   string         `json:"type"`
+	Name   string         `json:"name,omitempty"`
+	Strict bool           `json:"strict,omitempty"`
+	Schema map[string]any `json:"schema,omitempty"`
+}
+
+// useResponsesAPI returns true when the request asks for server-side web search.
+func useResponsesAPI(req *driver.Request) bool {
+	return len(extractOpenAIWebSearchTools(req)) > 0
+}
+
+func extractOpenAIWebSearchTools(req *driver.Request) []responsesTool {
+	if req == nil {
+		return nil
+	}
+	wantWeb := false
+	if req.SearchParameters != nil {
+		for _, src := range req.SearchParameters.Sources {
+			switch strings.ToLower(strings.TrimSpace(src.Type)) {
+			case "web", "web_search", "live_search":
+				wantWeb = true
+			}
+		}
+	}
+	for _, t := range req.Tools {
+		switch strings.ToLower(strings.TrimSpace(t.Type)) {
+		case "web", "web_search", "live_search", "web_search_preview":
+			wantWeb = true
+		}
+	}
+	if !wantWeb {
+		return nil
+	}
+	return []responsesTool{{Type: "web_search"}}
+}
+
+func buildResponsesRequest(req *driver.Request) (*responsesAPIRequest, error) {
+	if req == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		return nil, fmt.Errorf("model is required")
+	}
+	if len(req.Messages) == 0 {
+		return nil, fmt.Errorf("messages are required")
+	}
+
+	input := make([]responsesInputMessage, 0, len(req.Messages))
+	for _, msg := range req.Messages {
+		input = append(input, responsesInputMessage{
+			Role:    msg.Role,
+			Content: extractTextContent(msg.Content),
+		})
+	}
+
+	payload := &responsesAPIRequest{
+		Model:           req.Model,
+		Input:           input,
+		Tools:           extractOpenAIWebSearchTools(req),
+		Temperature:     req.Temperature,
+		MaxOutputTokens: req.MaxTokens,
+	}
+
+	if req.ResponseFormat != nil {
+		format := &responsesTextFormat{Type: req.ResponseFormat.Type}
+		if req.ResponseFormat.JSONSchema != nil {
+			format.Name = req.ResponseFormat.JSONSchema.Name
+			format.Strict = req.ResponseFormat.JSONSchema.Strict
+			format.Schema = req.ResponseFormat.JSONSchema.Schema
+		}
+		payload.Text = &responsesTextInput{Format: format}
+	}
+
+	return payload, nil
+}
+
+func extractTextContent(blocks []content.ContentBlock) string {
+	var parts []string
+	for _, block := range blocks {
+		if block.Type == content.ContentTypeText && block.Text != "" {
+			parts = append(parts, block.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 func buildChatRequest(req *driver.Request) (*chatCompletionRequest, error) {
 	if req == nil {
 		return nil, fmt.Errorf("request is required")

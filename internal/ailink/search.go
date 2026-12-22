@@ -90,9 +90,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
-	// search_parameters only works with the xAI driver. For other drivers, run “offline”.
-	// Note: some prompts declare web_search/x_search tools; these are xAI-only.
-	if resolved.Driver.Name() != "xai" {
+	// Live web search is supported on xAI and OpenAI (/v1/responses).
+	// Other drivers run offline with tool instructions stripped.
+	if !driverSupportsWebSearch(resolved.Driver) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -105,7 +105,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		}
 	}
 	if driverReq.SearchParameters != nil {
-		driverReq.Tools = nil // Prefer search_parameters for xAI; avoid conflicts
+		driverReq.Tools = nil // Prefer search_parameters for search-capable drivers; avoid conflicts
 	}
 
 	duration := s.Providers.cfg.DefaultTimeout
@@ -232,9 +232,9 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
-	// search_parameters only works with the xAI driver. For other drivers, run “offline”.
-	// Note: some prompts declare web_search/x_search tools; these are xAI-only.
-	if resolved.Driver.Name() != "xai" {
+	// Live web search is supported on xAI and OpenAI (/v1/responses).
+	// Other drivers run offline with tool instructions stripped.
+	if !driverSupportsWebSearch(resolved.Driver) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -310,6 +310,18 @@ func promptTools(def *prompt.Prompt, enabled bool) []driver.Tool {
 	return tools
 }
 
+func driverSupportsWebSearch(drv driver.Driver) bool {
+	if drv == nil {
+		return false
+	}
+	switch drv.Name() {
+	case "xai", "openai":
+		return true
+	default:
+		return false
+	}
+}
+
 func validatePromptProviderCompatibility(registry *Registry, def *prompt.Prompt, resolved *ResolvedProvider) error {
 	if !promptRequiresLiveSearchProvider(def) {
 		return nil
@@ -317,11 +329,11 @@ func validatePromptProviderCompatibility(registry *Registry, def *prompt.Prompt,
 	if resolved == nil || resolved.Driver == nil {
 		return nil
 	}
-	if resolved.Driver.Name() == "xai" {
+	if driverSupportsWebSearch(resolved.Driver) {
 		return nil
 	}
 
-	suggestion := "configure an xAI provider"
+	suggestion := "configure an xAI or OpenAI provider"
 	if providerID := suggestedXAIProviderID(registry); providerID != "" {
 		suggestion = fmt.Sprintf("use --provider %s", providerID)
 	}
