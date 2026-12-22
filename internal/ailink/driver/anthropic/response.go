@@ -139,17 +139,17 @@ func validateWebSearchToolResult(raw json.RawMessage) error {
 }
 
 type jsonCandidate struct {
-	raw        string
-	standalone bool
+	raw string
 }
 
 // selectFinalJSONText extracts the final JSON payload from joined post-tool text
 // blocks in a single full-text scan:
 //   - Scans the entire post-tool text (including past any closing code fences)
 //   - Fails closed if any JSON-like object (containing '"') is malformed or truncated
-//   - Prefers the last standalone JSON object (beginning its line) over inline
-//     quoted JSON snippets embedded in prose, consistently across single-block
-//     and multi-block responses.
+//   - When a single valid JSON object is present, returns it directly
+//   - When multiple valid JSON objects are present, selects the last object that
+//     carries structured response/assessment keys (ignoring quoted search snippets
+//     such as {"title":"...","summary":"..."}), and fails closed if none match.
 func selectFinalJSONText(textParts []string) (string, error) {
 	if len(textParts) == 0 {
 		return "", nil
@@ -159,15 +159,52 @@ func selectFinalJSONText(textParts []string) (string, error) {
 	if malformed {
 		return "", fmt.Errorf("malformed JSON in response")
 	}
+	if len(candidates) == 0 {
+		return extractJSON(joined), nil
+	}
+	if len(candidates) == 1 {
+		return candidates[0].raw, nil
+	}
+
+	// Multiple valid JSON objects present: prefer the last object carrying
+	// structured assessment/response keys so neither leading nor trailing quoted
+	// search snippets can override a real assessment, while a later prose-prefixed
+	// correction wins over an earlier draft assessment.
 	for i := len(candidates) - 1; i >= 0; i-- {
-		if candidates[i].standalone {
+		if looksLikeResponseObject(candidates[i].raw) {
 			return candidates[i].raw, nil
 		}
 	}
-	if len(candidates) > 0 {
-		return candidates[len(candidates)-1].raw, nil
+	return "", fmt.Errorf("ambiguous multiple JSON objects in response without assessment fields")
+}
+
+func looksLikeResponseObject(raw string) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		return false
 	}
-	return extractJSON(joined), nil
+	for _, key := range []string{
+		"risk_level",
+		"likely_available",
+		"recommendations",
+		"mentions",
+		"insights",
+		"items",
+		"candidates",
+		"pronunciation",
+		"typeability",
+		"overall_suitability",
+		"brand_assessment",
+		"domain_analysis",
+		"domains",
+		"concepts",
+		"directions",
+	} {
+		if _, ok := fields[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // scanJSONCandidates scans the entire text for top-level JSON objects without
@@ -212,10 +249,7 @@ func scanJSONCandidates(text string) (candidates []jsonCandidate, malformed bool
 			if depth == 0 {
 				candidate := text[objStart : i+1]
 				if json.Valid([]byte(candidate)) {
-					candidates = append(candidates, jsonCandidate{
-						raw:        candidate,
-						standalone: isStandaloneOnLine(text, objStart),
-					})
+					candidates = append(candidates, jsonCandidate{raw: candidate})
 				} else if looksLikeJSONAttempt(candidate) {
 					malformed = true
 				}
@@ -227,22 +261,6 @@ func scanJSONCandidates(text string) (candidates []jsonCandidate, malformed bool
 		malformed = true
 	}
 	return candidates, malformed
-}
-
-// isStandaloneOnLine reports whether the '{' at pos is preceded only by
-// horizontal whitespace since the start of its line.
-func isStandaloneOnLine(text string, pos int) bool {
-	for i := pos - 1; i >= 0; i-- {
-		switch text[i] {
-		case '\n', '\r':
-			return true
-		case ' ', '\t':
-			continue
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 func looksLikeJSONAttempt(s string) bool {
