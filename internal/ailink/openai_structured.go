@@ -43,7 +43,10 @@ func isOpenAIUnsupportedSchemaError(err error) bool {
 	var perr *driver.ProviderError
 	if errors.As(err, &perr) && perr != nil && perr.StatusCode == 400 {
 		msg := strings.ToLower(perr.Message)
-		return strings.Contains(msg, "json_schema") || strings.Contains(msg, "response_format")
+		return strings.Contains(msg, "json_schema") ||
+			strings.Contains(msg, "response_format") ||
+			strings.Contains(msg, "text.format") ||
+			strings.Contains(msg, "invalid schema")
 	}
 	return false
 }
@@ -55,5 +58,32 @@ func fallbackToJSONObject(req *driver.Request) {
 	if req.ResponseFormat == nil {
 		return
 	}
+	// OpenAI's Responses API forbids combining web_search with json_object mode;
+	// clear ResponseFormat so the model returns JSON per the prompt instructions.
+	if requestHasOpenAIWebSearch(req) {
+		req.ResponseFormat = nil
+		return
+	}
 	req.ResponseFormat = &driver.ResponseFormat{Type: "json_object"}
+}
+
+func requestHasOpenAIWebSearch(req *driver.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.SearchParameters != nil {
+		for _, src := range req.SearchParameters.Sources {
+			switch strings.ToLower(strings.TrimSpace(src.Type)) {
+			case "web", "web_search", "live_search":
+				return true
+			}
+		}
+	}
+	for _, t := range req.Tools {
+		switch strings.ToLower(strings.TrimSpace(t.Type)) {
+		case "web", "web_search", "live_search", "web_search_preview":
+			return true
+		}
+	}
+	return false
 }

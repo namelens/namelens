@@ -2,6 +2,7 @@ package ailink
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -31,15 +32,15 @@ func (d *recordingDriver) Name() string { return d.name }
 
 func (d *recordingDriver) Capabilities() driver.Capabilities { return driver.Capabilities{} }
 
-func TestServiceSearchDropsSearchParametersForNonXAI(t *testing.T) {
-	drv := &recordingDriver{name: "openai"}
+func TestServiceSearchDropsSearchParametersForOfflineDrivers(t *testing.T) {
+	drv := &recordingDriver{name: "anthropic"}
 
 	providers := &Registry{cfg: Config{}}
 	providers.cfg.DefaultProvider = "p"
 	providers.cfg.Providers = map[string]ProviderInstanceConfig{
 		"p": {
 			Enabled:     true,
-			AIProvider:  "openai",
+			AIProvider:  "anthropic",
 			Models:      map[string]string{"default": "m"},
 			Credentials: []CredentialConfig{{APIKey: "k"}},
 		},
@@ -59,15 +60,122 @@ func TestServiceSearchDropsSearchParametersForNonXAI(t *testing.T) {
 	require.Nil(t, drv.req.Tools)
 }
 
-func TestServiceGenerateRejectsShortDomainFinderWithoutXAI(t *testing.T) {
+func TestServiceSearchPreservesSearchParametersForOpenAI(t *testing.T) {
 	drv := &recordingDriver{name: "openai"}
 
 	providers := &Registry{cfg: Config{}}
+	providers.cfg.DefaultProvider = "p"
 	providers.cfg.Providers = map[string]ProviderInstanceConfig{
-		"namelens-openai": {
+		"p": {
 			Enabled:     true,
 			AIProvider:  "openai",
 			Models:      map[string]string{"default": "gpt-4o"},
+			Credentials: []CredentialConfig{{APIKey: "k"}},
+		},
+	}
+	providers.drivers = map[string]driver.Driver{"p:p0": drv}
+
+	promptDef := &prompt.Prompt{Config: prompt.Config{
+		Slug:           "name-availability",
+		SystemTemplate: "Start with broad x_search for mentions/handles on X, then web_search for domains, trademarks, unofficial sites, news.",
+		UserTemplate:   "usr",
+		Tools:          []prompt.ToolConfig{{Type: "web_search"}, {Type: "x_search"}},
+	}}
+	svc := &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}
+
+	resp, err := svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", UseTools: true})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.NotNil(t, drv.req)
+	require.NotNil(t, drv.req.SearchParameters)
+	require.Len(t, drv.req.SearchParameters.Sources, 2)
+	require.Equal(t, "web", drv.req.SearchParameters.Sources[0].Type)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "x_search")
+	require.Contains(t, drv.req.Messages[0].Content[0].Text, "web_search")
+}
+
+type mapPromptRegistry struct {
+	prompts map[string]*prompt.Prompt
+}
+
+func (m mapPromptRegistry) Get(slug string) (*prompt.Prompt, error) {
+	if p, ok := m.prompts[slug]; ok {
+		return p, nil
+	}
+	return nil, errors.New("prompt not found")
+}
+
+func (m mapPromptRegistry) List() []*prompt.Prompt {
+	out := make([]*prompt.Prompt, 0, len(m.prompts))
+	for _, p := range m.prompts {
+		out = append(out, p)
+	}
+	return out
+}
+
+func TestServiceOpenAIRewritesShippedDeepPromptAndOmitsJSONObjectForOpenSchemas(t *testing.T) {
+	defaults, err := prompt.LoadDefaults()
+	require.NoError(t, err)
+	reg := mapPromptRegistry{prompts: make(map[string]*prompt.Prompt, len(defaults))}
+	for _, p := range defaults {
+		reg.prompts[p.Config.Slug] = p
+	}
+	catalog := schema.NewCatalog(filepath.Join("..", "..", "schemas"))
+
+	newSvc := func() (*Service, *recordingDriver) {
+		drv := &recordingDriver{name: "openai"}
+		providers := &Registry{cfg: Config{DefaultProvider: "p"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"p": {
+				Enabled:     true,
+				AIProvider:  "openai",
+				Models:      map[string]string{"default": "gpt-4o"},
+				Credentials: []CredentialConfig{{APIKey: "k"}},
+			},
+		}
+		providers.drivers = map[string]driver.Driver{"p:p0": drv}
+		return &Service{Providers: providers, Registry: reg, Catalog: catalog}, drv
+	}
+
+	// 1) Shipped name-availability deep prompt: no x_search or "Search X" left.
+	svc, drv := newSvc()
+	_, err = svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", Depth: "deep", UseTools: true})
+	require.NoError(t, err)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "x_search")
+	require.NotContains(t, drv.req.Messages[1].Content[0].Text, "Search X")
+
+	// 2) Open-extension prompts (brand-proposal, domain-content) with web_search omit json_object before first hop.
+	for _, tc := range []struct {
+		slug string
+		vars map[string]string
+	}{
+		{slug: "brand-proposal", vars: map[string]string{"name": "test"}},
+		{slug: "domain-content", vars: map[string]string{"name": "example.com"}},
+	} {
+		svc, drv = newSvc()
+		_, err = svc.Generate(context.Background(), GenerateRequest{PromptSlug: tc.slug, Variables: tc.vars, UseTools: true})
+		require.NoError(t, err)
+		require.Nil(t, drv.req.ResponseFormat, "prompt %s should omit json_object when OpenAI web_search is active", tc.slug)
+	}
+
+	// 3) UseTools=false on OpenAI runs offline stripToolInstructions.
+	svc, drv = newSvc()
+	_, err = svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", Depth: "quick", UseTools: false})
+	require.NoError(t, err)
+	require.Nil(t, drv.req.SearchParameters)
+	require.Nil(t, drv.req.Tools)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "Use tools extensively")
+}
+
+func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testing.T) {
+	drv := &recordingDriver{name: "anthropic"}
+
+	providers := &Registry{cfg: Config{}}
+	providers.cfg.Providers = map[string]ProviderInstanceConfig{
+		"namelens-anthropic": {
+			Enabled:     true,
+			AIProvider:  "anthropic",
+			Models:      map[string]string{"default": "claude-sonnet-4-6"},
 			Credentials: []CredentialConfig{{APIKey: "k"}},
 		},
 		"namelens-xai": {
@@ -77,8 +185,8 @@ func TestServiceGenerateRejectsShortDomainFinderWithoutXAI(t *testing.T) {
 			Credentials: []CredentialConfig{{APIKey: "k"}},
 		},
 	}
-	providers.cfg.DefaultProvider = "namelens-openai"
-	providers.drivers = map[string]driver.Driver{"namelens-openai:p0": drv}
+	providers.cfg.DefaultProvider = "namelens-anthropic"
+	providers.drivers = map[string]driver.Driver{"namelens-anthropic:p0": drv}
 
 	promptDef := &prompt.Prompt{Config: prompt.Config{
 		Slug:           "short-domain-finder",
@@ -100,7 +208,7 @@ func TestServiceGenerateRejectsShortDomainFinderWithoutXAI(t *testing.T) {
 	require.Nil(t, resp)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `prompt "short-domain-finder" requires web_search tool support`)
-	require.Contains(t, err.Error(), `selected provider "namelens-openai"`)
+	require.Contains(t, err.Error(), `selected provider "namelens-anthropic"`)
 	require.Contains(t, err.Error(), `use --provider namelens-xai`)
 	require.Nil(t, drv.req, "request should fail before provider call")
 }

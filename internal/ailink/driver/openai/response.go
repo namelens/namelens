@@ -2,6 +2,7 @@ package openai
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/namelens/namelens/internal/ailink/content"
 	"github.com/namelens/namelens/internal/ailink/driver"
@@ -70,6 +71,110 @@ func toDriverResponse(resp *chatCompletionResponse) (*driver.Response, error) {
 			calls = append(calls, toolCall)
 		}
 		response.ToolCalls = calls
+	}
+
+	return response, nil
+}
+
+// responsesAPIResponse is for OpenAI's /v1/responses endpoint.
+type responsesAPIResponse struct {
+	ID                string                     `json:"id"`
+	Status            string                     `json:"status,omitempty"`
+	Error             *responsesAPIError         `json:"error,omitempty"`
+	IncompleteDetails *responsesIncompleteDetail `json:"incomplete_details,omitempty"`
+	Output            []responsesOutputItem      `json:"output"`
+	Usage             *responsesUsage            `json:"usage,omitempty"`
+}
+
+type responsesAPIError struct {
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+type responsesIncompleteDetail struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+type responsesOutputItem struct {
+	Type    string                   `json:"type"`
+	Role    string                   `json:"role,omitempty"`
+	Content []responsesOutputContent `json:"content,omitempty"`
+	Text    string                   `json:"text,omitempty"`
+}
+
+type responsesOutputContent struct {
+	Type    string `json:"type"`
+	Text    string `json:"text,omitempty"`
+	Refusal string `json:"refusal,omitempty"`
+}
+
+type responsesUsage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	TotalTokens  int `json:"total_tokens"`
+}
+
+func toDriverResponseFromResponses(resp *responsesAPIResponse) (*driver.Response, error) {
+	if resp == nil {
+		return nil, fmt.Errorf("empty response output")
+	}
+
+	if status := strings.TrimSpace(resp.Status); status != "" && status != "completed" {
+		if resp.Error != nil && strings.TrimSpace(resp.Error.Message) != "" {
+			return nil, fmt.Errorf("response %s: %s", status, strings.TrimSpace(resp.Error.Message))
+		}
+		if resp.IncompleteDetails != nil && strings.TrimSpace(resp.IncompleteDetails.Reason) != "" {
+			return nil, fmt.Errorf("response %s: %s", status, strings.TrimSpace(resp.IncompleteDetails.Reason))
+		}
+		return nil, fmt.Errorf("response did not complete: status=%s", status)
+	}
+
+	if len(resp.Output) == 0 {
+		return nil, fmt.Errorf("empty response output")
+	}
+
+	var textParts []string
+	var refusals []string
+	for _, item := range resp.Output {
+		switch item.Type {
+		case "message":
+			for _, c := range item.Content {
+				switch c.Type {
+				case "output_text":
+					if c.Text != "" {
+						textParts = append(textParts, c.Text)
+					}
+				case "refusal":
+					if c.Refusal != "" {
+						refusals = append(refusals, c.Refusal)
+					}
+				}
+			}
+			if item.Text != "" {
+				textParts = append(textParts, item.Text)
+			}
+		case "text":
+			if item.Text != "" {
+				textParts = append(textParts, item.Text)
+			}
+		}
+	}
+
+	if len(textParts) == 0 && len(refusals) > 0 {
+		return nil, fmt.Errorf("model refused request: %s", strings.Join(refusals, "; "))
+	}
+
+	response := &driver.Response{
+		Content:      []content.ContentBlock{{Type: content.ContentTypeText, Text: strings.Join(textParts, "\n")}},
+		FinishReason: "stop",
+	}
+
+	if resp.Usage != nil {
+		response.Usage = &driver.Usage{
+			PromptTokens:     resp.Usage.InputTokens,
+			CompletionTokens: resp.Usage.OutputTokens,
+			TotalTokens:      resp.Usage.TotalTokens,
+		}
 	}
 
 	return response, nil

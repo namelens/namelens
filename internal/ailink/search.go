@@ -90,9 +90,10 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
-	// search_parameters only works with the xAI driver. For other drivers, run “offline”.
-	// Note: some prompts declare web_search/x_search tools; these are xAI-only.
-	if resolved.Driver.Name() != "xai" {
+	// Live web search is supported on xAI and OpenAI (/v1/responses).
+	// Other drivers (or requests without attached search tools) run offline with
+	// tool instructions stripped.
+	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() == "openai" && !requestHasOpenAIWebSearch(driverReq)) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -103,9 +104,21 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 				driverReq.Messages[i].Content[j].Text = stripToolInstructions(driverReq.Messages[i].Content[j].Text)
 			}
 		}
+	} else if resolved.Driver.Name() == "openai" {
+		// OpenAI Responses API supports web_search, not x_search; rewrite x_search
+		// guidance so the model does not invent X-only tool results.
+		for i := range driverReq.Messages {
+			for j := range driverReq.Messages[i].Content {
+				driverReq.Messages[i].Content[j].Text = stripXSearchInstructions(driverReq.Messages[i].Content[j].Text)
+			}
+		}
+		// OpenAI Responses API forbids json_object alongside web_search.
+		if driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
+			driverReq.ResponseFormat = nil
+		}
 	}
 	if driverReq.SearchParameters != nil {
-		driverReq.Tools = nil // Prefer search_parameters for xAI; avoid conflicts
+		driverReq.Tools = nil // Prefer search_parameters for search-capable drivers; avoid conflicts
 	}
 
 	duration := s.Providers.cfg.DefaultTimeout
@@ -232,9 +245,10 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
-	// search_parameters only works with the xAI driver. For other drivers, run “offline”.
-	// Note: some prompts declare web_search/x_search tools; these are xAI-only.
-	if resolved.Driver.Name() != "xai" {
+	// Live web search is supported on xAI and OpenAI (/v1/responses).
+	// Other drivers (or requests without attached search tools) run offline with
+	// tool instructions stripped.
+	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() == "openai" && !requestHasOpenAIWebSearch(driverReq)) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -244,6 +258,18 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 			for j := range driverReq.Messages[i].Content {
 				driverReq.Messages[i].Content[j].Text = stripToolInstructions(driverReq.Messages[i].Content[j].Text)
 			}
+		}
+	} else if resolved.Driver.Name() == "openai" {
+		// OpenAI Responses API supports web_search, not x_search; rewrite x_search
+		// guidance so the model does not invent X-only tool results.
+		for i := range driverReq.Messages {
+			for j := range driverReq.Messages[i].Content {
+				driverReq.Messages[i].Content[j].Text = stripXSearchInstructions(driverReq.Messages[i].Content[j].Text)
+			}
+		}
+		// OpenAI Responses API forbids json_object alongside web_search.
+		if driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
+			driverReq.ResponseFormat = nil
 		}
 	}
 	if driverReq.SearchParameters != nil {
@@ -310,6 +336,18 @@ func promptTools(def *prompt.Prompt, enabled bool) []driver.Tool {
 	return tools
 }
 
+func driverSupportsWebSearch(drv driver.Driver) bool {
+	if drv == nil {
+		return false
+	}
+	switch drv.Name() {
+	case "xai", "openai":
+		return true
+	default:
+		return false
+	}
+}
+
 func validatePromptProviderCompatibility(registry *Registry, def *prompt.Prompt, resolved *ResolvedProvider) error {
 	if !promptRequiresLiveSearchProvider(def) {
 		return nil
@@ -317,11 +355,11 @@ func validatePromptProviderCompatibility(registry *Registry, def *prompt.Prompt,
 	if resolved == nil || resolved.Driver == nil {
 		return nil
 	}
-	if resolved.Driver.Name() == "xai" {
+	if driverSupportsWebSearch(resolved.Driver) {
 		return nil
 	}
 
-	suggestion := "configure an xAI provider"
+	suggestion := "configure an xAI or OpenAI provider"
 	if providerID := suggestedXAIProviderID(registry); providerID != "" {
 		suggestion = fmt.Sprintf("use --provider %s", providerID)
 	}
@@ -653,6 +691,23 @@ func (s *Service) validateResponse(def *prompt.Prompt, payload []byte) error {
 // stripToolInstructions removes tool-related instructions from prompts when tools
 // are not available. This prevents models like Claude from hallucinating tool calls
 // when they see tool instructions but no actual tool definitions are provided.
+// stripXSearchInstructions rewrites x_search and X-only search instructions for
+// providers (like OpenAI) that support web_search but not x_search, preventing
+// the model from fabricating X-tool results.
+func stripXSearchInstructions(text string) string {
+	replacer := strings.NewReplacer(
+		"Start with broad x_search for mentions/handles on X, then web_search for domains, trademarks, unofficial sites, news.",
+		"Use web_search for domains, trademarks, social/X mentions visible on the web, unofficial sites, and news (do not invent X results you did not observe via web_search).",
+		"Search X deeply for handles/projects/mentions (including variations),",
+		"Search the web deeply for handles, projects, and social/X mentions visible on the web (including variations; do not invent X results not observed via web_search),",
+		"real-time internet and X ecosystem research",
+		"real-time web research",
+		"x_search",
+		"web_search",
+	)
+	return replacer.Replace(text)
+}
+
 func stripToolInstructions(text string) string {
 	// Remove lines containing tool-related instructions
 	lines := strings.Split(text, "\n")
