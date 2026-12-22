@@ -302,6 +302,36 @@ func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testi
 			require.Nil(t, drv.req, "request should fail before provider call")
 		})
 	}
+
+	// x_search-only required-search prompt must also be rejected on Anthropic (no web source).
+	t.Run("x_search-only rejected on anthropic in Search and Generate", func(t *testing.T) {
+		drv := &recordingDriver{name: "anthropic"}
+		providers := &Registry{cfg: Config{DefaultProvider: "namelens-anthropic"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"namelens-anthropic": {Enabled: true, AIProvider: "anthropic", Models: map[string]string{"default": "claude-sonnet-4-6"}, Credentials: []CredentialConfig{{APIKey: "k"}}},
+			"namelens-xai":       {Enabled: true, AIProvider: "xai", Models: map[string]string{"default": "grok-4-1-fast-reasoning"}, Credentials: []CredentialConfig{{APIKey: "k"}}},
+		}
+		providers.drivers = map[string]driver.Driver{"namelens-anthropic:p0": drv}
+		promptDef := &prompt.Prompt{Config: prompt.Config{
+			Slug:           "short-domain-finder",
+			SystemTemplate: "sys",
+			UserTemplate:   "{{name}}",
+			Input:          prompt.InputSpec{RequiredVariables: []string{"name"}},
+			Tools:          []prompt.ToolConfig{{Type: " X_SEARCH "}},
+			ResponseSchema: map[string]any{"$ref": "ailink/v0/short-domain-finder-response"},
+		}}
+		svc := &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}
+
+		_, err := svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "short-domain-finder", UseTools: true})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "requires web_search tool support")
+		require.Nil(t, drv.req)
+
+		_, err = svc.Generate(context.Background(), GenerateRequest{PromptSlug: "short-domain-finder", Variables: map[string]string{"name": "test"}, UseTools: true})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "requires web_search tool support")
+		require.Nil(t, drv.req)
+	})
 }
 
 type stubPromptRegistry struct {

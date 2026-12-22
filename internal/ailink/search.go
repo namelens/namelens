@@ -357,7 +357,10 @@ func validatePromptProviderCompatibility(registry *Registry, def *prompt.Prompt,
 	if resolved == nil || resolved.Driver == nil {
 		return nil
 	}
-	if driverSupportsWebSearch(resolved.Driver) {
+	if resolved.Driver.Name() == "xai" {
+		return nil
+	}
+	if driverSupportsWebSearch(resolved.Driver) && hasWebSearchTools(def.Config.Tools) {
 		return nil
 	}
 
@@ -367,6 +370,16 @@ func validatePromptProviderCompatibility(registry *Registry, def *prompt.Prompt,
 	}
 
 	return fmt.Errorf("prompt %q requires web_search tool support; selected provider %q cannot satisfy it in this integration. %s", def.Config.Slug, resolved.ProviderID, suggestion)
+}
+
+func hasWebSearchTools(tools []prompt.ToolConfig) bool {
+	for _, tool := range tools {
+		switch strings.ToLower(strings.TrimSpace(tool.Type)) {
+		case "web", "web_search", "live_search", "web_search_preview", "web_search_20250305":
+			return true
+		}
+	}
+	return false
 }
 
 func promptRequiresLiveSearchProvider(def *prompt.Prompt) bool {
