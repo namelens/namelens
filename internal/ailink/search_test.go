@@ -33,14 +33,14 @@ func (d *recordingDriver) Name() string { return d.name }
 func (d *recordingDriver) Capabilities() driver.Capabilities { return driver.Capabilities{} }
 
 func TestServiceSearchDropsSearchParametersForOfflineDrivers(t *testing.T) {
-	drv := &recordingDriver{name: "anthropic"}
+	drv := &recordingDriver{name: "custom-offline"}
 
 	providers := &Registry{cfg: Config{}}
 	providers.cfg.DefaultProvider = "p"
 	providers.cfg.Providers = map[string]ProviderInstanceConfig{
 		"p": {
 			Enabled:     true,
-			AIProvider:  "anthropic",
+			AIProvider:  "custom-offline",
 			Models:      map[string]string{"default": "m"},
 			Credentials: []CredentialConfig{{APIKey: "k"}},
 		},
@@ -58,6 +58,47 @@ func TestServiceSearchDropsSearchParametersForOfflineDrivers(t *testing.T) {
 	require.NotNil(t, drv.req)
 	require.Nil(t, drv.req.SearchParameters)
 	require.Nil(t, drv.req.Tools)
+}
+
+func TestServiceSearchPreservesSearchParametersForAnthropic(t *testing.T) {
+	defaults, err := prompt.LoadDefaults()
+	require.NoError(t, err)
+	reg := mapPromptRegistry{prompts: make(map[string]*prompt.Prompt, len(defaults))}
+	for _, p := range defaults {
+		reg.prompts[p.Config.Slug] = p
+	}
+	catalog := schema.NewCatalog(filepath.Join("..", "..", "schemas"))
+
+	newSvc := func() (*Service, *recordingDriver) {
+		drv := &recordingDriver{name: "anthropic"}
+		providers := &Registry{cfg: Config{DefaultProvider: "p"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"p": {
+				Enabled:     true,
+				AIProvider:  "anthropic",
+				Models:      map[string]string{"default": "claude-sonnet-4-6"},
+				Credentials: []CredentialConfig{{APIKey: "k"}},
+			},
+		}
+		providers.drivers = map[string]driver.Driver{"p:p0": drv}
+		return &Service{Providers: providers, Registry: reg, Catalog: catalog}, drv
+	}
+
+	// Live search preserves SearchParameters and rewrites shipped deep X-search instructions.
+	svc, drv := newSvc()
+	_, err = svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", Depth: "deep", UseTools: true})
+	require.NoError(t, err)
+	require.NotNil(t, drv.req.SearchParameters)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "x_search")
+	require.NotContains(t, drv.req.Messages[1].Content[0].Text, "Search X")
+
+	// UseTools=false takes the offline strip path.
+	svc, drv = newSvc()
+	_, err = svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", Depth: "quick", UseTools: false})
+	require.NoError(t, err)
+	require.Nil(t, drv.req.SearchParameters)
+	require.Nil(t, drv.req.Tools)
+	require.NotContains(t, drv.req.Messages[0].Content[0].Text, "Use tools extensively")
 }
 
 func TestServiceSearchPreservesSearchParametersForOpenAI(t *testing.T) {
@@ -168,14 +209,14 @@ func TestServiceOpenAIRewritesShippedDeepPromptAndOmitsJSONObjectForOpenSchemas(
 }
 
 func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testing.T) {
-	drv := &recordingDriver{name: "anthropic"}
+	drv := &recordingDriver{name: "custom-offline"}
 
 	providers := &Registry{cfg: Config{}}
 	providers.cfg.Providers = map[string]ProviderInstanceConfig{
-		"namelens-anthropic": {
+		"namelens-offline": {
 			Enabled:     true,
-			AIProvider:  "anthropic",
-			Models:      map[string]string{"default": "claude-sonnet-4-6"},
+			AIProvider:  "custom-offline",
+			Models:      map[string]string{"default": "offline-model"},
 			Credentials: []CredentialConfig{{APIKey: "k"}},
 		},
 		"namelens-xai": {
@@ -185,8 +226,8 @@ func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testi
 			Credentials: []CredentialConfig{{APIKey: "k"}},
 		},
 	}
-	providers.cfg.DefaultProvider = "namelens-anthropic"
-	providers.drivers = map[string]driver.Driver{"namelens-anthropic:p0": drv}
+	providers.cfg.DefaultProvider = "namelens-offline"
+	providers.drivers = map[string]driver.Driver{"namelens-offline:p0": drv}
 
 	promptDef := &prompt.Prompt{Config: prompt.Config{
 		Slug:           "short-domain-finder",
@@ -208,7 +249,7 @@ func TestServiceGenerateRejectsShortDomainFinderWithoutLiveSearchDriver(t *testi
 	require.Nil(t, resp)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `prompt "short-domain-finder" requires web_search tool support`)
-	require.Contains(t, err.Error(), `selected provider "namelens-anthropic"`)
+	require.Contains(t, err.Error(), `selected provider "namelens-offline"`)
 	require.Contains(t, err.Error(), `use --provider namelens-xai`)
 	require.Nil(t, drv.req, "request should fail before provider call")
 }

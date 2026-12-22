@@ -81,7 +81,7 @@ func requestHasOpenAIWebSearch(req *driver.Request) bool {
 	}
 	for _, t := range req.Tools {
 		switch strings.ToLower(strings.TrimSpace(t.Type)) {
-		case "web", "web_search", "live_search", "web_search_preview":
+		case "web", "web_search", "live_search", "web_search_preview", "web_search_20250305":
 			return true
 		}
 	}

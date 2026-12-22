@@ -222,9 +222,73 @@ func TestClientName(t *testing.T) {
 func TestClientCapabilities(t *testing.T) {
 	client := NewClient("", "key")
 	caps := client.Capabilities()
-	require.False(t, caps.SupportsTools)
+	require.True(t, caps.SupportsTools)
 	require.False(t, caps.SupportsImages) // Claude doesn't generate images
 	require.False(t, caps.SupportsStreaming)
+}
+
+func TestClientSendsWebSearchToolAndParsesInterleavedBlocks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/messages", r.URL.Path)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(body, &payload))
+		tools, ok := payload["tools"].([]any)
+		require.True(t, ok, "expected tools array in Anthropic request")
+		require.Len(t, tools, 1)
+		tool0 := tools[0].(map[string]any)
+		require.Equal(t, "web_search_20250305", tool0["type"])
+		require.Equal(t, "web_search", tool0["name"])
+		require.Equal(t, float64(3), tool0["max_uses"])
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "msg_ws_1",
+			"type": "message",
+			"role": "assistant",
+			"stop_reason": "end_turn",
+			"content": [
+				{"type": "text", "text": "Searching for {draft} info..."},
+				{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "fulrun"}},
+				{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+				{"type": "text", "text": "{\"summary\":\"conflict found\",\"risk_level\":\"high\"}"}
+			],
+			"usage": {"input_tokens": 100, "output_tokens": 50}
+		}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "test-key")
+	client.HTTPClient = server.Client()
+	resp, err := client.Complete(context.Background(), &driver.Request{
+		Model:            "claude-sonnet-4-6",
+		Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check fulrun"}}}},
+		SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}, {Type: "x"}}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, "stop", resp.FinishReason)
+	require.Len(t, resp.Content, 1)
+	require.Equal(t, `{"summary":"conflict found","risk_level":"high"}`, resp.Content[0].Text)
+}
+
+func TestClientRejectsRefusalStopReason(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_ref","type":"message","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"cannot comply"}]}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "test-key")
+	client.HTTPClient = server.Client()
+	_, err := client.Complete(context.Background(), &driver.Request{
+		Model:    "claude-sonnet-4-6",
+		Messages: []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "hi"}}}},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "refused")
 }
 
 func TestBuildMessagesRequestValidation(t *testing.T) {

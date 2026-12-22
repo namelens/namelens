@@ -90,10 +90,10 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
-	// Live web search is supported on xAI and OpenAI (/v1/responses).
-	// Other drivers (or requests without attached search tools) run offline with
-	// tool instructions stripped.
-	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() == "openai" && !requestHasOpenAIWebSearch(driverReq)) {
+	// Live web search is supported on xAI, OpenAI (/v1/responses), and Anthropic
+	// (web_search_20250305). Other drivers (or requests without attached search
+	// tools) run offline with tool instructions stripped.
+	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() != "xai" && !requestHasOpenAIWebSearch(driverReq)) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -104,8 +104,8 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 				driverReq.Messages[i].Content[j].Text = stripToolInstructions(driverReq.Messages[i].Content[j].Text)
 			}
 		}
-	} else if resolved.Driver.Name() == "openai" {
-		// OpenAI Responses API supports web_search, not x_search; rewrite x_search
+	} else if resolved.Driver.Name() != "xai" {
+		// OpenAI and Anthropic support web_search, not x_search; rewrite x_search
 		// guidance so the model does not invent X-only tool results.
 		for i := range driverReq.Messages {
 			for j := range driverReq.Messages[i].Content {
@@ -113,7 +113,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 			}
 		}
 		// OpenAI Responses API forbids json_object alongside web_search.
-		if driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
+		if resolved.Driver.Name() == "openai" && driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
 			driverReq.ResponseFormat = nil
 		}
 	}
@@ -245,10 +245,10 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		PromptSlug:       promptDef.Config.Slug,
 	}
 
-	// Live web search is supported on xAI and OpenAI (/v1/responses).
-	// Other drivers (or requests without attached search tools) run offline with
-	// tool instructions stripped.
-	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() == "openai" && !requestHasOpenAIWebSearch(driverReq)) {
+	// Live web search is supported on xAI, OpenAI (/v1/responses), and Anthropic
+	// (web_search_20250305). Other drivers (or requests without attached search
+	// tools) run offline with tool instructions stripped.
+	if !driverSupportsWebSearch(resolved.Driver) || (resolved.Driver.Name() != "xai" && !requestHasOpenAIWebSearch(driverReq)) {
 		driverReq.SearchParameters = nil
 		driverReq.Tools = nil
 		// Strip tool-related instructions from the prompt to prevent hallucination.
@@ -259,8 +259,8 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 				driverReq.Messages[i].Content[j].Text = stripToolInstructions(driverReq.Messages[i].Content[j].Text)
 			}
 		}
-	} else if resolved.Driver.Name() == "openai" {
-		// OpenAI Responses API supports web_search, not x_search; rewrite x_search
+	} else if resolved.Driver.Name() != "xai" {
+		// OpenAI and Anthropic support web_search, not x_search; rewrite x_search
 		// guidance so the model does not invent X-only tool results.
 		for i := range driverReq.Messages {
 			for j := range driverReq.Messages[i].Content {
@@ -268,7 +268,7 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 			}
 		}
 		// OpenAI Responses API forbids json_object alongside web_search.
-		if driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
+		if resolved.Driver.Name() == "openai" && driverReq.ResponseFormat != nil && driverReq.ResponseFormat.Type == "json_object" {
 			driverReq.ResponseFormat = nil
 		}
 	}
@@ -341,7 +341,7 @@ func driverSupportsWebSearch(drv driver.Driver) bool {
 		return false
 	}
 	switch drv.Name() {
-	case "xai", "openai":
+	case "xai", "openai", "anthropic":
 		return true
 	default:
 		return false
@@ -359,7 +359,7 @@ func validatePromptProviderCompatibility(registry *Registry, def *prompt.Prompt,
 		return nil
 	}
 
-	suggestion := "configure an xAI or OpenAI provider"
+	suggestion := "configure an xAI, OpenAI, or Anthropic provider"
 	if providerID := suggestedXAIProviderID(registry); providerID != "" {
 		suggestion = fmt.Sprintf("use --provider %s", providerID)
 	}

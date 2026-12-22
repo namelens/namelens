@@ -38,7 +38,12 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 		return nil, fmt.Errorf("empty response")
 	}
 
-	// Extract text content from response blocks
+	if resp.StopReason == "refusal" {
+		return nil, fmt.Errorf("model refused request")
+	}
+
+	// Extract text content from response blocks (skipping server_tool_use and
+	// web_search_tool_result blocks emitted during server-side web search).
 	var textParts []string
 	for _, block := range resp.Content {
 		if block.Type == "text" && block.Text != "" {
@@ -46,18 +51,20 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 		}
 	}
 
-	// Combine all text blocks
-	var text string
-	if len(textParts) > 0 {
-		text = textParts[0]
-		for i := 1; i < len(textParts); i++ {
-			text += "\n" + textParts[i]
+	// Prefer extracting JSON from the last text block that contains a complete
+	// JSON object (server-side web search often emits pre-search narration text
+	// blocks before tool use, followed by the final JSON answer).
+	text := ""
+	for i := len(textParts) - 1; i >= 0; i-- {
+		candidate := extractJSON(textParts[i])
+		if strings.HasPrefix(candidate, "{") && strings.HasSuffix(candidate, "}") {
+			text = candidate
+			break
 		}
 	}
-
-	// Extract JSON from response text. Anthropic may include additional text
-	// (e.g., tool call hallucinations) before or around the JSON block.
-	text = extractJSON(text)
+	if text == "" && len(textParts) > 0 {
+		text = extractJSON(strings.Join(textParts, "\n"))
+	}
 
 	response := &driver.Response{
 		Content: []content.ContentBlock{

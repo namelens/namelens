@@ -8,12 +8,26 @@ import (
 	"github.com/namelens/namelens/internal/ailink/driver"
 )
 
+const (
+	anthropicWebSearchToolType = "web_search_20250305"
+	anthropicWebSearchToolName = "web_search"
+	defaultWebSearchMaxUses    = 3
+)
+
 // messagesRequest is the request body for the /v1/messages endpoint.
 type messagesRequest struct {
-	Model     string    `json:"model"`
-	MaxTokens int       `json:"max_tokens"`
-	Messages  []message `json:"messages"`
-	System    string    `json:"system,omitempty"`
+	Model     string       `json:"model"`
+	MaxTokens int          `json:"max_tokens"`
+	Messages  []message    `json:"messages"`
+	System    string       `json:"system,omitempty"`
+	Tools     []serverTool `json:"tools,omitempty"`
+}
+
+// serverTool represents an Anthropic server-side tool definition (e.g. web_search_20250305).
+type serverTool struct {
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	MaxUses int    `json:"max_uses,omitempty"`
 }
 
 // message represents a conversation message in Anthropic format.
@@ -92,9 +106,39 @@ func buildMessagesRequest(req *driver.Request) (*messagesRequest, error) {
 		MaxTokens: maxTokens,
 		Messages:  messages,
 		System:    systemText,
+		Tools:     extractAnthropicWebSearchTools(req),
 	}
 
 	return payload, nil
+}
+
+func extractAnthropicWebSearchTools(req *driver.Request) []serverTool {
+	if req == nil {
+		return nil
+	}
+	wantWeb := false
+	if req.SearchParameters != nil {
+		for _, src := range req.SearchParameters.Sources {
+			switch strings.ToLower(strings.TrimSpace(src.Type)) {
+			case "web", "web_search", "live_search":
+				wantWeb = true
+			}
+		}
+	}
+	for _, t := range req.Tools {
+		switch strings.ToLower(strings.TrimSpace(t.Type)) {
+		case "web", "web_search", "live_search", anthropicWebSearchToolType:
+			wantWeb = true
+		}
+	}
+	if !wantWeb {
+		return nil
+	}
+	return []serverTool{{
+		Type:    anthropicWebSearchToolType,
+		Name:    anthropicWebSearchToolName,
+		MaxUses: defaultWebSearchMaxUses,
+	}}
 }
 
 // extractTextContent extracts plain text from content blocks.
