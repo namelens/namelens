@@ -206,26 +206,22 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		return nil, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
 	}
 
-	if err := s.validateResponse(promptDef, []byte(raw)); err != nil {
-		// Preserve parsed fields to keep CLI output useful, but still signal schema failure.
-		parsed.Raw = append(parsed.Raw[:0], raw...)
-		parsed.Raw = truncateJSONRaw(parsed.Raw, rawLimit(s.Providers.cfg))
-		return parsed, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
+	valErr := s.validateResponse(promptDef, []byte(raw))
+	outRaw := []byte(raw)
+	if resp.Partial {
+		applyPartialSearchSafeguards(parsed, resp.Warnings)
+		outRaw = sanitizePartialRawJSON(outRaw, resp.Warnings)
 	}
 
-	if resp.Partial {
-		parsed.Partial = true
-		parsed.Warnings = append([]string(nil), resp.Warnings...)
-		if strings.TrimSpace(parsed.RiskLevel) == "" || strings.EqualFold(strings.TrimSpace(parsed.RiskLevel), "low") {
-			parsed.RiskLevel = "unknown"
-		}
-		if parsed.LikelyAvailable != nil && *parsed.LikelyAvailable {
-			parsed.LikelyAvailable = nil
-		}
+	if valErr != nil {
+		// Preserve parsed fields to keep CLI output useful, but still signal schema failure.
+		parsed.Raw = append(parsed.Raw[:0], outRaw...)
+		parsed.Raw = truncateJSONRaw(parsed.Raw, rawLimit(s.Providers.cfg))
+		return parsed, &RawResponseError{Err: valErr, Raw: json.RawMessage(outRaw)}
 	}
 
 	if isRawCaptureEnabled(s.Providers.cfg, req.IncludeRaw) {
-		parsed.Raw = append(parsed.Raw[:0], raw...)
+		parsed.Raw = append(parsed.Raw[:0], outRaw...)
 		parsed.Raw = truncateJSONRaw(parsed.Raw, rawLimit(s.Providers.cfg))
 	} else {
 		parsed.Raw = nil
@@ -372,12 +368,17 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		return nil, errors.New("empty response content")
 	}
 
-	if err := s.validateResponse(promptDef, []byte(raw)); err != nil {
-		return nil, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
+	valErr := s.validateResponse(promptDef, []byte(raw))
+	outRaw := []byte(raw)
+	if resp.Partial {
+		outRaw = sanitizePartialRawJSON(outRaw, resp.Warnings)
+	}
+	if valErr != nil {
+		return nil, &RawResponseError{Err: valErr, Raw: json.RawMessage(outRaw)}
 	}
 
 	response := &GenerateResponse{
-		Raw:      json.RawMessage(raw),
+		Raw:      json.RawMessage(outRaw),
 		Partial:  resp.Partial,
 		Warnings: append([]string(nil), resp.Warnings...),
 	}
@@ -386,6 +387,76 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 	}
 
 	return response, nil
+}
+
+func applyPartialSearchSafeguards(parsed *SearchResponse, warnings []string) {
+	if parsed == nil {
+		return
+	}
+	parsed.Partial = true
+	if len(warnings) > 0 {
+		parsed.Warnings = append([]string(nil), warnings...)
+	}
+	if strings.TrimSpace(parsed.RiskLevel) == "" || strings.EqualFold(strings.TrimSpace(parsed.RiskLevel), "low") {
+		parsed.RiskLevel = "unknown"
+	}
+	if parsed.LikelyAvailable != nil && *parsed.LikelyAvailable {
+		parsed.LikelyAvailable = nil
+	}
+}
+
+// sanitizePartialRawJSON downgrades optimistic availability/risk verdicts
+// recursively inside a partial JSON payload and annotates the top-level object
+// with partial=true and any warnings so downstream raw-JSON consumers cannot
+// present a budget-capped search as a completed low-risk clearance.
+func sanitizePartialRawJSON(raw []byte, warnings []string) []byte {
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
+		return raw
+	}
+	sanitizePartialMap(root)
+	root["partial"] = true
+	if len(warnings) > 0 {
+		root["warnings"] = append([]string(nil), warnings...)
+	}
+	encoded, err := json.Marshal(root)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func sanitizePartialMap(m map[string]any) {
+	if m == nil {
+		return
+	}
+	if riskVal, ok := m["risk_level"]; ok {
+		if riskStr, ok := riskVal.(string); ok {
+			trimmed := strings.TrimSpace(riskStr)
+			if trimmed == "" || strings.EqualFold(trimmed, "low") {
+				m["risk_level"] = "unknown"
+			}
+		}
+	}
+	if availVal, ok := m["likely_available"]; ok {
+		if avail, ok := availVal.(bool); ok && avail {
+			delete(m, "likely_available")
+		}
+	}
+	for _, v := range m {
+		sanitizePartialValue(v)
+	}
+}
+
+func sanitizePartialValue(v any) {
+	switch node := v.(type) {
+	case map[string]any:
+		sanitizePartialMap(node)
+	case []any:
+		for _, elem := range node {
+			sanitizePartialValue(elem)
+		}
+	}
 }
 
 func promptTools(def *prompt.Prompt, enabled bool) []driver.Tool {

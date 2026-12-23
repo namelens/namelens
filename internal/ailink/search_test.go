@@ -590,3 +590,111 @@ func TestServicePreservesToolMaxUsesAndDowngradesPartialResponses(t *testing.T) 
 	require.True(t, genResp.Partial)
 	require.Len(t, genResp.Warnings, 1)
 }
+
+func TestServicePartialSanitizationAcrossGenerateAndSchemaRecovery(t *testing.T) {
+	catalog := schema.NewCatalog(filepath.Join("..", "..", "schemas"))
+
+	newSvc := func(promptDef *prompt.Prompt, resp *driver.Response) *Service {
+		drv := &recordingDriver{name: "anthropic", resp: resp}
+		providers := &Registry{cfg: Config{DefaultProvider: "p"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"p": {
+				Enabled:     true,
+				AIProvider:  "anthropic",
+				Models:      map[string]string{"default": "claude-sonnet-4-6"},
+				Credentials: []CredentialConfig{{APIKey: "k"}},
+			},
+		}
+		providers.drivers = map[string]driver.Driver{"p:p0": drv}
+		return &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}, Catalog: catalog}
+	}
+
+	// 1. Partial Generate sanitizes Raw JSON (nested items + top-level) and annotates partial/warnings.
+	genPrompt := &prompt.Prompt{
+		Config: prompt.Config{
+			Slug:           "brand-proposal",
+			SystemTemplate: "sys",
+			UserTemplate:   "usr {{name}}",
+			Tools:          []prompt.ToolConfig{{Type: "web_search"}},
+		},
+	}
+	genSvc := newSvc(genPrompt, &driver.Response{
+		Content: []content.ContentBlock{{
+			Type: content.ContentTypeText,
+			Text: `{"summary":"looks clear","risk_level":"low","likely_available":true,"items":[{"name":"alpha","risk_level":"low","likely_available":true},{"name":"beta","risk_level":"high","likely_available":false}]}`,
+		}},
+		Partial:  true,
+		Warnings: []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+	})
+	genResp, err := genSvc.Generate(context.Background(), GenerateRequest{
+		PromptSlug: "brand-proposal",
+		Variables:  map[string]string{"name": "alpha"},
+		UseTools:   true,
+	})
+	require.NoError(t, err)
+	require.True(t, genResp.Partial)
+	require.Contains(t, string(genResp.Raw), `"partial":true`)
+	require.Contains(t, string(genResp.Raw), `max_uses_exceeded`)
+	require.NotContains(t, string(genResp.Raw), `"risk_level":"low"`)
+	require.NotContains(t, string(genResp.Raw), `"likely_available":true`)
+	require.Contains(t, string(genResp.Raw), `"risk_level":"high"`)
+
+	// 2. Single-search schema-failure recovery still applies partial safeguards.
+	searchPrompt := &prompt.Prompt{
+		Config: prompt.Config{
+			Slug:           "name-availability",
+			SystemTemplate: "sys",
+			UserTemplate:   "usr {{name}}",
+			ResponseSchema: map[string]any{"$ref": "ailink/v0/search-response"},
+			Tools:          []prompt.ToolConfig{{Type: "web_search"}},
+		},
+	}
+	searchSvc := newSvc(searchPrompt, &driver.Response{
+		Content: []content.ContentBlock{{
+			Type: content.ContentTypeText,
+			// Invalid mentions[0].source enum triggers schema validation error, returning recovered parsed + error.
+			Text: `{"summary":"looks clear","risk_level":"low","likely_available":true,"mentions":[{"source":"invalid-enum","description":"x"}]}`,
+		}},
+		Partial:  true,
+		Warnings: []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+	})
+	recoveredSearch, err := searchSvc.Search(context.Background(), SearchRequest{Name: "alpha", PromptSlug: "name-availability", UseTools: true})
+	require.Error(t, err)
+	require.NotNil(t, recoveredSearch)
+	require.True(t, recoveredSearch.Partial)
+	require.Len(t, recoveredSearch.Warnings, 1)
+	require.Equal(t, "unknown", recoveredSearch.RiskLevel)
+	require.Nil(t, recoveredSearch.LikelyAvailable)
+
+	// 3. Bulk schema-failure recovery applies partial safeguards and downgrades low/available items.
+	bulkPrompt := &prompt.Prompt{
+		Config: prompt.Config{
+			Slug:           "name-availability-bulk",
+			SystemTemplate: "sys",
+			UserTemplate:   "usr {{names}}",
+			ResponseSchema: map[string]any{"$ref": "ailink/v0/search-response"},
+			Tools:          []prompt.ToolConfig{{Type: "web_search"}},
+		},
+	}
+	bulkSvc := newSvc(bulkPrompt, &driver.Response{
+		Content: []content.ContentBlock{{
+			Type: content.ContentTypeText,
+			// Missing top-level "summary" triggers schema error; lenient decoder recovers items.
+			Text: `{"items":[{"name":"alpha","summary":"looks clear","risk_level":"low","likely_available":true}]}`,
+		}},
+		Partial:  true,
+		Warnings: []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+	})
+	recoveredBulk, err := bulkSvc.SearchBulk(context.Background(), BulkSearchRequest{
+		Names:      []string{"alpha"},
+		PromptSlug: "name-availability-bulk",
+		UseTools:   true,
+	})
+	require.Error(t, err)
+	require.NotNil(t, recoveredBulk)
+	require.True(t, recoveredBulk.Partial)
+	require.NotEmpty(t, recoveredBulk.Warnings)
+	require.Len(t, recoveredBulk.Items, 1)
+	require.Equal(t, "unknown", recoveredBulk.Items[0].RiskLevel)
+	require.Nil(t, recoveredBulk.Items[0].LikelyAvailable)
+}

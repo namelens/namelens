@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/namelens/namelens/internal/ailink"
+	"github.com/namelens/namelens/internal/core"
 )
 
 func TestExpertBulkKey_LowersAndTrims(t *testing.T) {
@@ -117,4 +118,36 @@ func TestWaitForFallbackSlot_ReturnsCanceledErrorWhenContextExpiresDuringWait(t 
 	require.Equal(t, "AILINK_FALLBACK_CANCELED", err.Code)
 	require.NotEmpty(t, err.Message)
 	require.Less(t, elapsed, 500*time.Millisecond, "should return promptly on cancel, not wait the full 5s")
+}
+
+func TestBulkResponseToMapPreservesPartialAndDigest(t *testing.T) {
+	yes := true
+	bulk := &ailink.BulkSearchResponse{
+		Partial:  true,
+		Warnings: []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+		Items: []ailink.BulkSearchItem{
+			{Name: "alpha", Summary: "clear?", RiskLevel: "low", LikelyAvailable: &yes},
+			{Name: "beta", Summary: "conflict", RiskLevel: "high"},
+		},
+	}
+	got := bulkResponseToMap(bulk)
+
+	alpha := got["alpha"]
+	if alpha == nil || !alpha.Partial || len(alpha.Warnings) != 1 {
+		t.Fatalf("expected alpha partial metadata preserved, got %+v", alpha)
+	}
+	if alpha.RiskLevel != "unknown" || alpha.LikelyAvailable != nil {
+		t.Fatalf("expected alpha low/available downgraded, got risk=%q avail=%v", alpha.RiskLevel, alpha.LikelyAvailable)
+	}
+	if d := core.NewExpertDigest("alpha", nil, alpha, nil); d == nil || d.Status != "partial (risk: unknown)" {
+		t.Fatalf("expected alpha digest 'partial (risk: unknown)', got %+v", d)
+	}
+
+	beta := got["beta"]
+	if beta == nil || !beta.Partial || len(beta.Warnings) != 1 {
+		t.Fatalf("expected beta partial metadata preserved, got %+v", beta)
+	}
+	if d := core.NewExpertDigest("beta", nil, beta, nil); d == nil || d.Status != "partial (risk: high)" {
+		t.Fatalf("expected beta digest 'partial (risk: high)', got %+v", d)
+	}
 }

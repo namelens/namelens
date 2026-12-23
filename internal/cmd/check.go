@@ -1006,7 +1006,7 @@ func runExpertBulk(ctx context.Context, cfg *config.Config, store *store.Store, 
 			var cached ailink.BulkSearchResponse
 			jsonErr := json.Unmarshal([]byte(entry.ResponseJSON), &cached)
 			if jsonErr == nil {
-				return bulkItemsToMap(cached.Items), nil
+				return bulkResponseToMap(&cached), nil
 			}
 			observability.CLILogger.Warn("Expert bulk cache decode failed", zap.Error(jsonErr))
 		}
@@ -1035,7 +1035,7 @@ func runExpertBulk(ctx context.Context, cfg *config.Config, store *store.Store, 
 		observability.CLILogger.Warn("Expert bulk response failed schema validation; using partial results", zap.Error(err))
 	}
 
-	out := bulkItemsToMap(bulk.Items)
+	out := bulkResponseToMap(bulk)
 
 	if bulk.Partial {
 		observability.CLILogger.Warn("Expert bulk search returned partial results; skipping cache",
