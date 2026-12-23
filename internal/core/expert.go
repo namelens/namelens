@@ -56,11 +56,17 @@ func NewExpertDigest(name string, results []*CheckResult, resp *ailink.SearchRes
 	}
 
 	level := strings.TrimSpace(resp.RiskLevel)
+	if resp.Partial && (level == "" || strings.EqualFold(level, "low")) {
+		level = "unknown"
+	}
 	if level == "" {
 		digest.Status = "risk: unknown"
 	} else {
 		digest.Status = "risk: " + level
 		digest.RiskLevel = level
+	}
+	if resp.Partial {
+		digest.Status = "partial (" + digest.Status + ")"
 	}
 
 	notes := strings.TrimSpace(resp.Summary)

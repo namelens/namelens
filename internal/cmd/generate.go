@@ -202,10 +202,19 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 			zap.Strings("dropped", dropped))
 	}
 
+	if response.Partial {
+		observability.CLILogger.Warn("Generation returned partial web search results",
+			zap.Strings("warnings", response.Warnings))
+	}
+
 	// Output
 	if jsonOutput {
 		fmt.Println(string(rawOutput))
 		return nil
+	}
+
+	if response.Partial {
+		fmt.Printf("⚠️  Partial search results: %s\n\n", strings.Join(response.Warnings, "; "))
 	}
 
 	return printGenerateResults(rawOutput, concept, promptDef.Config.Slug, promptDef.Config.ResponseSchema)

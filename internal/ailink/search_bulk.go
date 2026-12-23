@@ -25,9 +25,11 @@ type BulkSearchRequest struct {
 
 // BulkSearchResponse is the validated response for a bulk search.
 type BulkSearchResponse struct {
-	Summary string           `json:"summary,omitempty"`
-	Items   []BulkSearchItem `json:"items"`
-	Raw     json.RawMessage  `json:"raw,omitempty"`
+	Summary  string           `json:"summary,omitempty"`
+	Items    []BulkSearchItem `json:"items"`
+	Partial  bool             `json:"partial,omitempty"`
+	Warnings []string         `json:"warnings,omitempty"`
+	Raw      json.RawMessage  `json:"raw,omitempty"`
 }
 
 // BulkSearchItem is a per-name assessment.
@@ -97,8 +99,14 @@ func (s *Service) SearchBulk(ctx context.Context, req BulkSearchRequest) (*BulkS
 		if errors.As(err, &rawErr) {
 			parsed, decodeErr := decodeBulkSearchResponseLenient(rawErr.Raw)
 			if decodeErr == nil && parsed != nil && len(parsed.Items) > 0 {
+				warnings := extractWarningsFromRawJSON(rawErr.Raw)
+				if len(warnings) == 0 {
+					warnings = []string{"bulk expert response recovered after schema validation failure"}
+				}
+				applyPartialBulkSafeguards(parsed, warnings)
 				if isRawCaptureEnabled(s.Providers.cfg, req.IncludeRaw) {
-					parsed.Raw = append(parsed.Raw[:0], rawErr.Raw...)
+					sanitized := sanitizePartialRawJSON(rawErr.Raw, parsed.Warnings)
+					parsed.Raw = append(parsed.Raw[:0], sanitized...)
 					parsed.Raw = truncateJSONRaw(parsed.Raw, rawLimit(s.Providers.cfg))
 				}
 				return parsed, err
@@ -112,12 +120,52 @@ func (s *Service) SearchBulk(ctx context.Context, req BulkSearchRequest) (*BulkS
 		return nil, &RawResponseError{Err: err, Raw: append(json.RawMessage(nil), gen.Raw...)}
 	}
 
+	if gen.Partial {
+		applyPartialBulkSafeguards(parsed, gen.Warnings)
+	}
+
 	if isRawCaptureEnabled(s.Providers.cfg, req.IncludeRaw) {
 		parsed.Raw = append(parsed.Raw[:0], gen.Raw...)
 		parsed.Raw = truncateJSONRaw(parsed.Raw, rawLimit(s.Providers.cfg))
 	}
 
 	return parsed, nil
+}
+
+func applyPartialBulkSafeguards(parsed *BulkSearchResponse, warnings []string) {
+	if parsed == nil {
+		return
+	}
+	parsed.Partial = true
+	if len(warnings) > 0 {
+		parsed.Warnings = append([]string(nil), warnings...)
+	}
+	for i := range parsed.Items {
+		if strings.TrimSpace(parsed.Items[i].RiskLevel) == "" || strings.EqualFold(strings.TrimSpace(parsed.Items[i].RiskLevel), "low") {
+			parsed.Items[i].RiskLevel = "unknown"
+		}
+		if parsed.Items[i].LikelyAvailable != nil && *parsed.Items[i].LikelyAvailable {
+			parsed.Items[i].LikelyAvailable = nil
+		}
+	}
+}
+
+func extractWarningsFromRawJSON(raw []byte) []string {
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil
+	}
+	items, ok := payload["warnings"].([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
 }
 
 func decodeBulkSearchResponseLenient(raw []byte) (*BulkSearchResponse, error) {

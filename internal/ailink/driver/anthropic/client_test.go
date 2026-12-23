@@ -241,7 +241,7 @@ func TestClientSendsWebSearchToolAndParsesInterleavedBlocks(t *testing.T) {
 		tool0 := tools[0].(map[string]any)
 		require.Equal(t, "web_search_20250305", tool0["type"])
 		require.Equal(t, "web_search", tool0["name"])
-		require.Equal(t, float64(3), tool0["max_uses"])
+		require.Equal(t, float64(defaultWebSearchMaxUses), tool0["max_uses"])
 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -432,19 +432,19 @@ func TestClientRejectsWebSearchToolResultError(t *testing.T) {
 			wantErr: "web_search tool failed: too_many_requests",
 		},
 		{
-			name: "max_uses_exceeded even after prior empty result",
+			name: "invalid_input fails closed even after prior empty result",
 			body: `{
-				"id": "msg_ws_max",
+				"id": "msg_ws_invalid",
 				"type": "message",
 				"role": "assistant",
 				"stop_reason": "end_turn",
 				"content": [
 					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
-					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_2", "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_2", "content": {"type": "web_search_tool_result_error", "error_code": "invalid_input"}},
 					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
 				]
 			}`,
-			wantErr: "web_search tool failed: max_uses_exceeded",
+			wantErr: "web_search tool failed: invalid_input",
 		},
 		{
 			name: "malformed null result content",
@@ -469,6 +469,35 @@ func TestClientRejectsWebSearchToolResultError(t *testing.T) {
 				"stop_reason": "end_turn",
 				"content": [
 					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [null]},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: malformed_result_item",
+		},
+		{
+			name: "max_uses_exceeded with zero prior succeeded searches fails closed",
+			body: `{
+				"id": "msg_ws_zero_ok",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
+				]
+			}`,
+			wantErr: "web_search tool failed: max_uses_exceeded",
+		},
+		{
+			name: "hard malformed error fails closed even after succeeded search",
+			body: `{
+				"id": "msg_ws_mixed_hard",
+				"type": "message",
+				"role": "assistant",
+				"stop_reason": "end_turn",
+				"content": [
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [{"type": "web_search_result", "url": "https://example.com"}]},
+					{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_2", "content": [null]},
 					{"type": "text", "text": "{\"summary\":\"looks clear\",\"risk_level\":\"low\"}"}
 				]
 			}`,
@@ -687,6 +716,170 @@ func TestExtractJSON(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := extractJSON(tt.input)
 			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestClientWebSearchMaxUsesParameterization(t *testing.T) {
+	cases := []struct {
+		name          string
+		clientMaxUses int
+		req           *driver.Request
+		wantMaxUses   int
+	}{
+		{
+			name:          "default when unset",
+			clientMaxUses: 0,
+			req: &driver.Request{
+				Model:            "claude-sonnet-4-6",
+				Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check"}}}},
+				SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+			},
+			wantMaxUses: defaultWebSearchMaxUses,
+		},
+		{
+			name:          "client override applies when request unset",
+			clientMaxUses: 8,
+			req: &driver.Request{
+				Model:            "claude-sonnet-4-6",
+				Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check"}}}},
+				SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}},
+			},
+			wantMaxUses: 8,
+		},
+		{
+			name:          "tool config max_uses overrides client default",
+			clientMaxUses: 8,
+			req: &driver.Request{
+				Model:    "claude-sonnet-4-6",
+				Messages: []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check"}}}},
+				Tools: []driver.Tool{{
+					Type:   "web_search",
+					Config: map[string]any{"max_uses": 9},
+				}},
+			},
+			wantMaxUses: 9,
+		},
+		{
+			name:          "request SearchParameters.MaxUses takes highest precedence",
+			clientMaxUses: 8,
+			req: &driver.Request{
+				Model:            "claude-sonnet-4-6",
+				Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check"}}}},
+				SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}, MaxUses: 12},
+				Tools: []driver.Tool{{
+					Type:   "web_search",
+					Config: map[string]any{"max_uses": 9},
+				}},
+			},
+			wantMaxUses: 12,
+		},
+		{
+			name:          "clamped to maxWebSearchMaxUses",
+			clientMaxUses: 99,
+			req: &driver.Request{
+				Model:            "claude-sonnet-4-6",
+				Messages:         []content.Message{{Role: "user", Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: "check"}}}},
+				SearchParameters: &driver.SearchParameters{Sources: []driver.Source{{Type: "web"}}, MaxUses: 50},
+			},
+			wantMaxUses: maxWebSearchMaxUses,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := buildMessagesRequestWithMaxUses(tc.req, tc.clientMaxUses)
+			require.NoError(t, err)
+			require.Len(t, payload.Tools, 1)
+			require.Equal(t, tc.wantMaxUses, payload.Tools[0].MaxUses)
+		})
+	}
+}
+
+func TestClientAcceptsPartialWebSearchResultsOnMaxUsesExceeded(t *testing.T) {
+	t.Run("max_uses_exceeded_after_grounded_hits_sets_partial_and_warnings", func(t *testing.T) {
+		resp, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}`)},
+				{Type: "text", Text: `{"summary":"partial findings","risk_level":"medium"}`},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.True(t, resp.Partial)
+		require.Len(t, resp.Warnings, 1)
+		require.Contains(t, resp.Warnings[0], "max_uses_exceeded")
+		require.Equal(t, `{"summary":"partial findings","risk_level":"medium"}`, resp.Content[0].Text)
+	})
+
+	t.Run("max_uses_exceeded_after_empty_result_fails_closed", func(t *testing.T) {
+		_, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`[]`)},
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}`)},
+				{Type: "text", Text: `{"summary":"no hits found","risk_level":"low"}`},
+			},
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "web_search tool failed: max_uses_exceeded")
+	})
+
+	t.Run("max_uses_exceeded_before_later_grounded_hits_fails_closed", func(t *testing.T) {
+		_, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}`)},
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
+				{Type: "text", Text: `{"summary":"later hit","risk_level":"medium"}`},
+			},
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "web_search tool failed: max_uses_exceeded")
+	})
+
+	for _, hardCode := range []string{"too_many_requests", "unavailable"} {
+		t.Run(hardCode+"_fails_closed_even_after_grounded_hits", func(t *testing.T) {
+			_, err := toDriverResponse(&messagesResponse{
+				StopReason: "end_turn",
+				Content: []responseContentBlock{
+					{Type: "server_tool_use"},
+					{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
+					{Type: "server_tool_use"},
+					{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"` + hardCode + `"}`)},
+					{Type: "text", Text: `{"summary":"partial findings","risk_level":"medium"}`},
+				},
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "web_search tool failed: "+hardCode)
+		})
+	}
+
+	for _, badText := range []string{"", "Plain prose without JSON."} {
+		t.Run("partial_requires_valid_post_tool_json", func(t *testing.T) {
+			contentBlocks := []responseContentBlock{
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}`)},
+			}
+			if badText != "" {
+				contentBlocks = append(contentBlocks, responseContentBlock{Type: "text", Text: badText})
+			}
+			_, err := toDriverResponse(&messagesResponse{
+				StopReason: "end_turn",
+				Content:    contentBlocks,
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "missing JSON payload in partial response")
 		})
 	}
 }

@@ -21,10 +21,11 @@ const (
 
 // Client implements the Anthropic Claude driver via direct HTTP.
 type Client struct {
-	BaseURL    string
-	APIKey     string
-	HTTPClient *http.Client
-	Timeout    time.Duration
+	BaseURL          string
+	APIKey           string
+	HTTPClient       *http.Client
+	Timeout          time.Duration
+	WebSearchMaxUses int
 }
 
 // NewClient returns a client with defaults applied.
@@ -63,7 +64,7 @@ func (c *Client) Complete(ctx context.Context, req *driver.Request) (*driver.Res
 		return nil, fmt.Errorf("api key is required")
 	}
 
-	payload, err := buildMessagesRequest(req)
+	payload, err := buildMessagesRequestWithMaxUses(req, c.WebSearchMaxUses)
 	if err != nil {
 		return nil, err
 	}
@@ -126,19 +127,18 @@ func (c *Client) Complete(ctx context.Context, req *driver.Request) (*driver.Res
 		return nil, fmt.Errorf("read response: %w", err)
 	}
 
-	// Trace the request/response
-	driver.Trace(driver.TraceEntry{
-		Driver:      "anthropic",
-		Endpoint:    url,
-		Method:      "POST",
-		Model:       payload.Model,
-		RequestBody: body,
-		StatusCode:  resp.StatusCode,
-		Response:    respBody,
-		DurationMs:  duration.Milliseconds(),
-	})
-
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		driver.Trace(driver.TraceEntry{
+			Driver:      "anthropic",
+			Endpoint:    url,
+			Method:      "POST",
+			Model:       payload.Model,
+			RequestBody: body,
+			StatusCode:  resp.StatusCode,
+			Response:    respBody,
+			Error:       strings.TrimSpace(string(respBody)),
+			DurationMs:  duration.Milliseconds(),
+		})
 		return nil, &driver.ProviderError{
 			Provider:    "anthropic",
 			StatusCode:  resp.StatusCode,
@@ -149,10 +149,39 @@ func (c *Client) Complete(ctx context.Context, req *driver.Request) (*driver.Res
 
 	var parsed messagesResponse
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		driver.Trace(driver.TraceEntry{
+			Driver:      "anthropic",
+			Endpoint:    url,
+			Method:      "POST",
+			Model:       payload.Model,
+			RequestBody: body,
+			StatusCode:  resp.StatusCode,
+			Response:    respBody,
+			Error:       fmt.Sprintf("decode response: %v", err),
+			DurationMs:  duration.Milliseconds(),
+		})
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
-	return toDriverResponse(&parsed)
+	out, err := toDriverResponse(&parsed)
+	traceEntry := driver.TraceEntry{
+		Driver:      "anthropic",
+		Endpoint:    url,
+		Method:      "POST",
+		Model:       payload.Model,
+		RequestBody: body,
+		StatusCode:  resp.StatusCode,
+		Response:    respBody,
+		DurationMs:  duration.Milliseconds(),
+	}
+	if err != nil {
+		traceEntry.Error = err.Error()
+	} else if out != nil {
+		traceEntry.Partial = out.Partial
+		traceEntry.Warnings = out.Warnings
+	}
+	driver.Trace(traceEntry)
+	return out, err
 }
 
 func withTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

@@ -23,8 +23,17 @@ func expertBulkKey(name string) string {
 // keyed by expertBulkKey so live and cache paths produce identically-keyed
 // maps.
 func bulkItemsToMap(items []ailink.BulkSearchItem) map[string]*ailink.SearchResponse {
-	out := make(map[string]*ailink.SearchResponse, len(items))
-	for _, item := range items {
+	return bulkResponseToMap(&ailink.BulkSearchResponse{Items: items})
+}
+
+// bulkResponseToMap converts a BulkSearchResponse into per-name SearchResponse
+// entries while preserving response-level Partial and Warnings metadata.
+func bulkResponseToMap(bulk *ailink.BulkSearchResponse) map[string]*ailink.SearchResponse {
+	if bulk == nil {
+		return map[string]*ailink.SearchResponse{}
+	}
+	out := make(map[string]*ailink.SearchResponse, len(bulk.Items))
+	for _, item := range bulk.Items {
 		resp := &ailink.SearchResponse{
 			Summary:         item.Summary,
 			LikelyAvailable: item.LikelyAvailable,
@@ -33,6 +42,16 @@ func bulkItemsToMap(items []ailink.BulkSearchItem) map[string]*ailink.SearchResp
 			Insights:        item.Insights,
 			Mentions:        item.Mentions,
 			Recommendations: item.Recommendations,
+			Partial:         bulk.Partial,
+			Warnings:        append([]string(nil), bulk.Warnings...),
+		}
+		if resp.Partial {
+			if strings.TrimSpace(resp.RiskLevel) == "" || strings.EqualFold(strings.TrimSpace(resp.RiskLevel), "low") {
+				resp.RiskLevel = "unknown"
+			}
+			if resp.LikelyAvailable != nil && *resp.LikelyAvailable {
+				resp.LikelyAvailable = nil
+			}
 		}
 		out[expertBulkKey(item.Name)] = resp
 	}

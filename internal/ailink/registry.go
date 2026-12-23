@@ -269,6 +269,11 @@ func (r *Registry) driverFor(providerID string, providerCfg ProviderInstanceConf
 	case "anthropic":
 		client := anthropic.NewClient(providerCfg.BaseURL, cred.APIKey)
 		client.Timeout = maxTimeout
+		if providerCfg.WebSearchMaxUses > 0 {
+			client.WebSearchMaxUses = providerCfg.WebSearchMaxUses
+		} else if r.cfg.WebSearchMaxUses > 0 {
+			client.WebSearchMaxUses = r.cfg.WebSearchMaxUses
+		}
 		r.drivers[driverKey] = client
 		return client, nil
 	default:

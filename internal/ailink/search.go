@@ -16,10 +16,52 @@ import (
 )
 
 const (
-	defaultPromptSlug = "name-availability"
-	defaultTimeout    = 60 * time.Second
-	maxTimeout        = 5 * time.Minute
+	defaultPromptSlug    = "name-availability"
+	defaultTimeout       = 60 * time.Second
+	maxTimeout           = 5 * time.Minute
+	deepWebSearchMaxUses = 10
 )
+
+func resolveWebSearchMaxUses(globalMax, providerMax, toolMax int, depth string) int {
+	if providerMax > 0 {
+		return providerMax
+	}
+	if globalMax > 0 {
+		return globalMax
+	}
+	if toolMax > 0 {
+		return toolMax
+	}
+	if strings.EqualFold(strings.TrimSpace(depth), "deep") {
+		return deepWebSearchMaxUses
+	}
+	return 0
+}
+
+func parseToolMaxUses(cfg map[string]any) int {
+	if len(cfg) == 0 {
+		return 0
+	}
+	v, ok := cfg["max_uses"]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case int:
+		if n > 0 {
+			return n
+		}
+	case int64:
+		if n > 0 {
+			return int(n)
+		}
+	case float64:
+		if n >= 1 {
+			return int(n)
+		}
+	}
+	return 0
+}
 
 // Service coordinates prompt loading, provider selection, and driver execution.
 type Service struct {
@@ -79,6 +121,10 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	}
 	if err := validatePromptProviderCompatibility(s.Providers, promptDef, resolved); err != nil {
 		return nil, err
+	}
+
+	if searchParams != nil {
+		searchParams.MaxUses = resolveWebSearchMaxUses(s.Providers.cfg.WebSearchMaxUses, resolved.Provider.WebSearchMaxUses, searchParams.MaxUses, req.Depth)
 	}
 
 	driverReq := &driver.Request{
@@ -155,20 +201,30 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		return nil, errors.New("empty response content")
 	}
 
-	parsed, err := decodeSearchResponse([]byte(raw))
-	if err != nil {
-		return nil, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
+	outRaw := []byte(raw)
+	if resp.Partial {
+		outRaw = sanitizePartialRawJSON(outRaw, resp.Warnings)
 	}
 
-	if err := s.validateResponse(promptDef, []byte(raw)); err != nil {
+	parsed, err := decodeSearchResponse([]byte(raw))
+	if err != nil {
+		return nil, &RawResponseError{Err: err, Raw: json.RawMessage(outRaw)}
+	}
+
+	valErr := s.validateResponse(promptDef, []byte(raw))
+	if resp.Partial {
+		applyPartialSearchSafeguards(parsed, resp.Warnings)
+	}
+
+	if valErr != nil {
 		// Preserve parsed fields to keep CLI output useful, but still signal schema failure.
-		parsed.Raw = append(parsed.Raw[:0], raw...)
+		parsed.Raw = append(parsed.Raw[:0], outRaw...)
 		parsed.Raw = truncateJSONRaw(parsed.Raw, rawLimit(s.Providers.cfg))
-		return parsed, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
+		return parsed, &RawResponseError{Err: valErr, Raw: json.RawMessage(outRaw)}
 	}
 
 	if isRawCaptureEnabled(s.Providers.cfg, req.IncludeRaw) {
-		parsed.Raw = append(parsed.Raw[:0], raw...)
+		parsed.Raw = append(parsed.Raw[:0], outRaw...)
 		parsed.Raw = truncateJSONRaw(parsed.Raw, rawLimit(s.Providers.cfg))
 	} else {
 		parsed.Raw = nil
@@ -235,6 +291,10 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 	}
 	if err := validatePromptProviderCompatibility(s.Providers, promptDef, resolved); err != nil {
 		return nil, err
+	}
+
+	if searchParams != nil {
+		searchParams.MaxUses = resolveWebSearchMaxUses(s.Providers.cfg.WebSearchMaxUses, resolved.Provider.WebSearchMaxUses, searchParams.MaxUses, req.Depth)
 	}
 
 	driverReq := &driver.Request{
@@ -311,16 +371,110 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		return nil, errors.New("empty response content")
 	}
 
-	if err := s.validateResponse(promptDef, []byte(raw)); err != nil {
-		return nil, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
+	valErr := s.validateResponse(promptDef, []byte(raw))
+	outRaw := []byte(raw)
+	if resp.Partial {
+		outRaw = sanitizePartialRawJSON(outRaw, resp.Warnings)
+	}
+	if valErr != nil {
+		return nil, &RawResponseError{Err: valErr, Raw: json.RawMessage(outRaw)}
 	}
 
-	response := &GenerateResponse{Raw: json.RawMessage(raw)}
+	response := &GenerateResponse{
+		Raw:      json.RawMessage(outRaw),
+		Partial:  resp.Partial,
+		Warnings: append([]string(nil), resp.Warnings...),
+	}
 	if isRawCaptureEnabled(s.Providers.cfg, req.IncludeRaw) {
 		response.Raw = truncateJSONRaw(response.Raw, rawLimit(s.Providers.cfg))
 	}
 
 	return response, nil
+}
+
+func applyPartialSearchSafeguards(parsed *SearchResponse, warnings []string) {
+	if parsed == nil {
+		return
+	}
+	parsed.Partial = true
+	if len(warnings) > 0 {
+		parsed.Warnings = append([]string(nil), warnings...)
+	}
+	if strings.TrimSpace(parsed.RiskLevel) == "" || strings.EqualFold(strings.TrimSpace(parsed.RiskLevel), "low") {
+		parsed.RiskLevel = "unknown"
+	}
+	if parsed.LikelyAvailable != nil && *parsed.LikelyAvailable {
+		parsed.LikelyAvailable = nil
+	}
+}
+
+// sanitizePartialRawJSON downgrades optimistic availability/risk verdicts
+// recursively inside a partial JSON payload (matching keys case-insensitively
+// to match encoding/json decoding semantics) and annotates the top-level object
+// with canonical partial=true and warnings so downstream raw-JSON consumers
+// cannot present a budget-capped search as a completed low-risk clearance.
+func sanitizePartialRawJSON(raw []byte, warnings []string) []byte {
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
+		return raw
+	}
+	sanitizePartialMap(root)
+	// Remove any case-variant partial/warnings keys before writing canonical ones.
+	for k := range root {
+		if strings.EqualFold(k, "partial") || strings.EqualFold(k, "warnings") {
+			delete(root, k)
+		}
+	}
+	root["partial"] = true
+	if len(warnings) > 0 {
+		root["warnings"] = append([]string(nil), warnings...)
+	}
+	encoded, err := json.Marshal(root)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func sanitizePartialMap(m map[string]any) {
+	if m == nil {
+		return
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
+		v := m[k]
+		switch {
+		case strings.EqualFold(k, "risk_level"):
+			if riskStr, ok := v.(string); ok {
+				trimmed := strings.TrimSpace(riskStr)
+				if trimmed == "" || strings.EqualFold(trimmed, "low") {
+					delete(m, k)
+					m["risk_level"] = "unknown"
+					continue
+				}
+			}
+		case strings.EqualFold(k, "likely_available"):
+			if avail, ok := v.(bool); ok && avail {
+				delete(m, k)
+				continue
+			}
+		}
+		sanitizePartialValue(v)
+	}
+}
+
+func sanitizePartialValue(v any) {
+	switch node := v.(type) {
+	case map[string]any:
+		sanitizePartialMap(node)
+	case []any:
+		for _, elem := range node {
+			sanitizePartialValue(elem)
+		}
+	}
 }
 
 func promptTools(def *prompt.Prompt, enabled bool) []driver.Tool {
@@ -458,6 +612,9 @@ func buildSearchParams(tools []prompt.ToolConfig, enabled bool) *driver.SearchPa
 	for _, tool := range tools {
 		if srcType, ok := sourceMap[strings.ToLower(strings.TrimSpace(tool.Type))]; ok {
 			params.Sources = append(params.Sources, driver.Source{Type: srcType})
+			if srcType == "web" && params.MaxUses <= 0 {
+				params.MaxUses = parseToolMaxUses(tool.Config)
+			}
 		}
 	}
 	if len(params.Sources) == 0 {

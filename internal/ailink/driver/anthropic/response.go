@@ -56,21 +56,41 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 	// Inspect server-side web_search_tool_result blocks for execution errors or
 	// malformed content, and locate the final text segment after the last server
 	// tool interaction.
+	//
+	// Partial-result policy (strict fail-closed):
+	//   - Wire/protocol errors, invalid queries, and backend/rate-limit failures
+	//     (including too_many_requests and unavailable) always fail closed.
+	//   - Only max_uses_exceeded (bounded search budget cap) may be tolerated, and
+	//     ONLY when at least one *prior* search returned grounded hits (non-empty
+	//     web_search_result items) BEFORE the cap was hit. Empty [] results or
+	//     later successes do not authorize ignoring an earlier error.
+	//   - Any tolerated partial result is explicitly flagged on driver.Response
+	//     (Partial=true, Warnings populated) and requires a single valid post-tool
+	//     JSON object.
 	lastToolIdx := -1
-	var searchErrors []string
+	groundedSearches := 0
+	var hardSearchErrors []string
+	var softSearchErrors []string
 	for i, block := range resp.Content {
 		switch block.Type {
 		case "server_tool_use":
 			lastToolIdx = i
 		case "web_search_tool_result":
 			lastToolIdx = i
-			if err := validateWebSearchToolResult(block.Content); err != nil {
-				searchErrors = append(searchErrors, err.Error())
+			hitCount, code, err := validateWebSearchToolResult(block.Content)
+			if err != nil {
+				if code == "max_uses_exceeded" && groundedSearches > 0 {
+					softSearchErrors = append(softSearchErrors, code)
+				} else {
+					hardSearchErrors = append(hardSearchErrors, code)
+				}
+			} else if hitCount > 0 {
+				groundedSearches++
 			}
 		}
 	}
-	if len(searchErrors) > 0 {
-		return nil, fmt.Errorf("web_search tool failed: %s", strings.Join(searchErrors, ", "))
+	if len(hardSearchErrors) > 0 {
+		return nil, fmt.Errorf("web_search tool failed: %s", strings.Join(hardSearchErrors, ", "))
 	}
 
 	// Extract text blocks only from the final segment after any server tool calls
@@ -83,7 +103,8 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 		}
 	}
 
-	text, err := selectFinalJSONText(textParts)
+	partial := len(softSearchErrors) > 0
+	text, err := selectFinalJSONText(textParts, partial)
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +114,12 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 			{Type: content.ContentTypeText, Text: text},
 		},
 		FinishReason: mapStopReason(resp.StopReason),
+		Partial:      partial,
+	}
+	if partial {
+		response.Warnings = []string{
+			fmt.Sprintf("web_search partial: %s after %d grounded search(es)", strings.Join(softSearchErrors, ", "), groundedSearches),
+		}
 	}
 
 	if resp.Usage != nil {
@@ -110,10 +137,10 @@ type webSearchResultItem struct {
 	Type string `json:"type"`
 }
 
-func validateWebSearchToolResult(raw json.RawMessage) error {
+func validateWebSearchToolResult(raw json.RawMessage) (int, string, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return fmt.Errorf("empty_result_content")
+		return 0, "empty_result_content", fmt.Errorf("empty_result_content")
 	}
 	var errObj webSearchToolResultError
 	if json.Unmarshal(raw, &errObj) == nil && errObj.Type == "web_search_tool_result_error" {
@@ -121,21 +148,21 @@ func validateWebSearchToolResult(raw json.RawMessage) error {
 		if code == "" {
 			code = "unknown"
 		}
-		return fmt.Errorf("%s", code)
+		return 0, code, fmt.Errorf("%s", code)
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
-		return fmt.Errorf("malformed_result_content")
+		return 0, "malformed_result_content", fmt.Errorf("malformed_result_content")
 	}
 	// Empty arrays [] are valid (a search query for a novel name may return zero hits),
 	// but every present element must be a valid web_search_result object.
 	for _, elem := range items {
 		var item webSearchResultItem
 		if err := json.Unmarshal(elem, &item); err != nil || item.Type != "web_search_result" {
-			return fmt.Errorf("malformed_result_item")
+			return 0, "malformed_result_item", fmt.Errorf("malformed_result_item")
 		}
 	}
-	return nil
+	return len(items), "", nil
 }
 
 type jsonCandidate struct {
@@ -149,9 +176,14 @@ type jsonCandidate struct {
 //   - Fails closed if multiple valid JSON objects appear in the post-tool text
 //     (preventing stale draft fallback or quoted search snippets from being
 //     silently selected as the structured response)
+//   - When requireJSON is true (e.g. partial web_search responses), fails closed
+//     if no valid JSON object is present in post-tool text
 //   - Returns the single valid JSON object when exactly one is present.
-func selectFinalJSONText(textParts []string) (string, error) {
+func selectFinalJSONText(textParts []string, requireJSON bool) (string, error) {
 	if len(textParts) == 0 {
+		if requireJSON {
+			return "", fmt.Errorf("missing JSON payload in partial response")
+		}
 		return "", nil
 	}
 	joined := strings.Join(textParts, "\n")
@@ -160,6 +192,9 @@ func selectFinalJSONText(textParts []string) (string, error) {
 		return "", fmt.Errorf("malformed JSON in response")
 	}
 	if len(candidates) == 0 {
+		if requireJSON {
+			return "", fmt.Errorf("missing JSON payload in partial response")
+		}
 		return extractJSON(joined), nil
 	}
 	if len(candidates) > 1 {

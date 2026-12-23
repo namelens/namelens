@@ -11,7 +11,8 @@ import (
 const (
 	anthropicWebSearchToolType = "web_search_20250305"
 	anthropicWebSearchToolName = "web_search"
-	defaultWebSearchMaxUses    = 3
+	defaultWebSearchMaxUses    = 6
+	maxWebSearchMaxUses        = 20
 )
 
 // messagesRequest is the request body for the /v1/messages endpoint.
@@ -44,6 +45,10 @@ type contentBlock struct {
 
 // buildMessagesRequest converts a driver.Request to an Anthropic messagesRequest.
 func buildMessagesRequest(req *driver.Request) (*messagesRequest, error) {
+	return buildMessagesRequestWithMaxUses(req, 0)
+}
+
+func buildMessagesRequestWithMaxUses(req *driver.Request, clientMaxUses int) (*messagesRequest, error) {
 	if req == nil {
 		return nil, fmt.Errorf("request is required")
 	}
@@ -106,17 +111,18 @@ func buildMessagesRequest(req *driver.Request) (*messagesRequest, error) {
 		MaxTokens: maxTokens,
 		Messages:  messages,
 		System:    systemText,
-		Tools:     extractAnthropicWebSearchTools(req),
+		Tools:     extractAnthropicWebSearchTools(req, clientMaxUses),
 	}
 
 	return payload, nil
 }
 
-func extractAnthropicWebSearchTools(req *driver.Request) []serverTool {
+func extractAnthropicWebSearchTools(req *driver.Request, clientMaxUses int) []serverTool {
 	if req == nil {
 		return nil
 	}
 	wantWeb := false
+	reqMaxUses := 0
 	if req.SearchParameters != nil {
 		for _, src := range req.SearchParameters.Sources {
 			switch strings.ToLower(strings.TrimSpace(src.Type)) {
@@ -124,21 +130,65 @@ func extractAnthropicWebSearchTools(req *driver.Request) []serverTool {
 				wantWeb = true
 			}
 		}
+		if req.SearchParameters.MaxUses > 0 {
+			reqMaxUses = req.SearchParameters.MaxUses
+		}
 	}
+	toolMaxUses := 0
 	for _, t := range req.Tools {
 		switch strings.ToLower(strings.TrimSpace(t.Type)) {
 		case "web", "web_search", "live_search", anthropicWebSearchToolType:
 			wantWeb = true
+			if toolMaxUses <= 0 {
+				toolMaxUses = parseMaxUsesConfig(t.Config)
+			}
 		}
 	}
 	if !wantWeb {
 		return nil
 	}
+	maxUses := defaultWebSearchMaxUses
+	switch {
+	case reqMaxUses > 0:
+		maxUses = reqMaxUses
+	case toolMaxUses > 0:
+		maxUses = toolMaxUses
+	case clientMaxUses > 0:
+		maxUses = clientMaxUses
+	}
+	if maxUses > maxWebSearchMaxUses {
+		maxUses = maxWebSearchMaxUses
+	}
 	return []serverTool{{
 		Type:    anthropicWebSearchToolType,
 		Name:    anthropicWebSearchToolName,
-		MaxUses: defaultWebSearchMaxUses,
+		MaxUses: maxUses,
 	}}
+}
+
+func parseMaxUsesConfig(cfg map[string]any) int {
+	if len(cfg) == 0 {
+		return 0
+	}
+	v, ok := cfg["max_uses"]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case int:
+		if n > 0 {
+			return n
+		}
+	case int64:
+		if n > 0 {
+			return int(n)
+		}
+	case float64:
+		if n >= 1 {
+			return int(n)
+		}
+	}
+	return 0
 }
 
 // extractTextContent extracts plain text from content blocks.

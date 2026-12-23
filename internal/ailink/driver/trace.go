@@ -19,6 +19,8 @@ type TraceEntry struct {
 	StatusCode  int             `json:"status_code,omitempty"`
 	Response    json.RawMessage `json:"response,omitempty"`
 	Error       string          `json:"error,omitempty"`
+	Partial     bool            `json:"partial,omitempty"`
+	Warnings    []string        `json:"warnings,omitempty"`
 	DurationMs  int64           `json:"duration_ms"`
 }
 
