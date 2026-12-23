@@ -499,3 +499,18 @@ func TestServiceSearchRequestTimeoutOverridesShorterConfigDefault(t *testing.T) 
 	require.LessOrEqual(t, remaining, 91*time.Second, "deadline should track the request timeout (90s), not the shorter config default (30s)")
 	require.GreaterOrEqual(t, remaining, 89*time.Second)
 }
+
+func TestResolveWebSearchMaxUses(t *testing.T) {
+	if got := resolveWebSearchMaxUses(0, 0, "quick"); got != 0 {
+		t.Fatalf("expected 0 for unset quick depth, got %d", got)
+	}
+	if got := resolveWebSearchMaxUses(0, 0, "deep"); got != deepWebSearchMaxUses {
+		t.Fatalf("expected %d for deep depth, got %d", deepWebSearchMaxUses, got)
+	}
+	if got := resolveWebSearchMaxUses(7, 0, "deep"); got != 7 {
+		t.Fatalf("expected global override 7, got %d", got)
+	}
+	if got := resolveWebSearchMaxUses(7, 12, "quick"); got != 12 {
+		t.Fatalf("expected provider override 12, got %d", got)
+	}
+}

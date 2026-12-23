@@ -7,9 +7,10 @@ import "time"
 // This is intentionally self-contained so it can later be extracted as a
 // standalone library configuration subtree.
 type Config struct {
-	DefaultProvider string        `mapstructure:"default_provider"`
-	DefaultTimeout  time.Duration `mapstructure:"default_timeout"`
-	CacheTTL        time.Duration `mapstructure:"cache_ttl"`
+	DefaultProvider  string        `mapstructure:"default_provider"`
+	DefaultTimeout   time.Duration `mapstructure:"default_timeout"`
+	CacheTTL         time.Duration `mapstructure:"cache_ttl"`
+	WebSearchMaxUses int           `mapstructure:"web_search_max_uses"`
 
 	// PromptsDir allows applications to override the built-in prompt set.
 	// Prompts are owned by the application, but must follow AILink prompt rules.
@@ -46,10 +47,11 @@ type ProviderInstanceConfig struct {
 	// If missing/invalid, selection falls back to SelectionPolicy.
 	DefaultCredential string `mapstructure:"default_credential"`
 
-	BaseURL      string            `mapstructure:"base_url"`
-	Models       map[string]string `mapstructure:"models"`
-	Capabilities Capabilities      `mapstructure:"capabilities"`
-	Roles        []string          `mapstructure:"roles"`
+	BaseURL          string            `mapstructure:"base_url"`
+	Models           map[string]string `mapstructure:"models"`
+	Capabilities     Capabilities      `mapstructure:"capabilities"`
+	Roles            []string          `mapstructure:"roles"`
+	WebSearchMaxUses int               `mapstructure:"web_search_max_uses"`
 
 	Credentials []CredentialConfig `mapstructure:"credentials"`
 }

@@ -21,10 +21,11 @@ const (
 
 // Client implements the Anthropic Claude driver via direct HTTP.
 type Client struct {
-	BaseURL    string
-	APIKey     string
-	HTTPClient *http.Client
-	Timeout    time.Duration
+	BaseURL          string
+	APIKey           string
+	HTTPClient       *http.Client
+	Timeout          time.Duration
+	WebSearchMaxUses int
 }
 
 // NewClient returns a client with defaults applied.
@@ -63,7 +64,7 @@ func (c *Client) Complete(ctx context.Context, req *driver.Request) (*driver.Res
 		return nil, fmt.Errorf("api key is required")
 	}
 
-	payload, err := buildMessagesRequest(req)
+	payload, err := buildMessagesRequestWithMaxUses(req, c.WebSearchMaxUses)
 	if err != nil {
 		return nil, err
 	}

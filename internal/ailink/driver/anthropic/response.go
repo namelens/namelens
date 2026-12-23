@@ -56,21 +56,41 @@ func toDriverResponse(resp *messagesResponse) (*driver.Response, error) {
 	// Inspect server-side web_search_tool_result blocks for execution errors or
 	// malformed content, and locate the final text segment after the last server
 	// tool interaction.
+	//
+	// Partial-result policy:
+	//   - Wire/protocol errors (empty/malformed content or invalid queries) always
+	//     fail closed.
+	//   - Soft/transient errors (max_uses_exceeded, too_many_requests, unavailable)
+	//     fail closed when zero searches succeeded (no grounded results obtained),
+	//     but are tolerated when at least one earlier search succeeded so Claude's
+	//     final synthesis from partial live results can still be returned.
 	lastToolIdx := -1
-	var searchErrors []string
+	succeededSearches := 0
+	var hardSearchErrors []string
+	var softSearchErrors []string
 	for i, block := range resp.Content {
 		switch block.Type {
 		case "server_tool_use":
 			lastToolIdx = i
 		case "web_search_tool_result":
 			lastToolIdx = i
-			if err := validateWebSearchToolResult(block.Content); err != nil {
-				searchErrors = append(searchErrors, err.Error())
+			code, soft, err := validateWebSearchToolResult(block.Content)
+			if err != nil {
+				if soft {
+					softSearchErrors = append(softSearchErrors, code)
+				} else {
+					hardSearchErrors = append(hardSearchErrors, code)
+				}
+			} else {
+				succeededSearches++
 			}
 		}
 	}
-	if len(searchErrors) > 0 {
-		return nil, fmt.Errorf("web_search tool failed: %s", strings.Join(searchErrors, ", "))
+	if len(hardSearchErrors) > 0 {
+		return nil, fmt.Errorf("web_search tool failed: %s", strings.Join(hardSearchErrors, ", "))
+	}
+	if len(softSearchErrors) > 0 && succeededSearches == 0 {
+		return nil, fmt.Errorf("web_search tool failed: %s", strings.Join(softSearchErrors, ", "))
 	}
 
 	// Extract text blocks only from the final segment after any server tool calls
@@ -110,10 +130,19 @@ type webSearchResultItem struct {
 	Type string `json:"type"`
 }
 
-func validateWebSearchToolResult(raw json.RawMessage) error {
+func isSoftWebSearchError(code string) bool {
+	switch code {
+	case "max_uses_exceeded", "too_many_requests", "unavailable":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateWebSearchToolResult(raw json.RawMessage) (string, bool, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return fmt.Errorf("empty_result_content")
+		return "empty_result_content", false, fmt.Errorf("empty_result_content")
 	}
 	var errObj webSearchToolResultError
 	if json.Unmarshal(raw, &errObj) == nil && errObj.Type == "web_search_tool_result_error" {
@@ -121,21 +150,21 @@ func validateWebSearchToolResult(raw json.RawMessage) error {
 		if code == "" {
 			code = "unknown"
 		}
-		return fmt.Errorf("%s", code)
+		return code, isSoftWebSearchError(code), fmt.Errorf("%s", code)
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
-		return fmt.Errorf("malformed_result_content")
+		return "malformed_result_content", false, fmt.Errorf("malformed_result_content")
 	}
 	// Empty arrays [] are valid (a search query for a novel name may return zero hits),
 	// but every present element must be a valid web_search_result object.
 	for _, elem := range items {
 		var item webSearchResultItem
 		if err := json.Unmarshal(elem, &item); err != nil || item.Type != "web_search_result" {
-			return fmt.Errorf("malformed_result_item")
+			return "malformed_result_item", false, fmt.Errorf("malformed_result_item")
 		}
 	}
-	return nil
+	return "", false, nil
 }
 
 type jsonCandidate struct {

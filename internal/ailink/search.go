@@ -16,10 +16,24 @@ import (
 )
 
 const (
-	defaultPromptSlug = "name-availability"
-	defaultTimeout    = 60 * time.Second
-	maxTimeout        = 5 * time.Minute
+	defaultPromptSlug    = "name-availability"
+	defaultTimeout       = 60 * time.Second
+	maxTimeout           = 5 * time.Minute
+	deepWebSearchMaxUses = 10
 )
+
+func resolveWebSearchMaxUses(globalMax, providerMax int, depth string) int {
+	if providerMax > 0 {
+		return providerMax
+	}
+	if globalMax > 0 {
+		return globalMax
+	}
+	if strings.EqualFold(strings.TrimSpace(depth), "deep") {
+		return deepWebSearchMaxUses
+	}
+	return 0
+}
 
 // Service coordinates prompt loading, provider selection, and driver execution.
 type Service struct {
@@ -79,6 +93,10 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	}
 	if err := validatePromptProviderCompatibility(s.Providers, promptDef, resolved); err != nil {
 		return nil, err
+	}
+
+	if searchParams != nil {
+		searchParams.MaxUses = resolveWebSearchMaxUses(s.Providers.cfg.WebSearchMaxUses, resolved.Provider.WebSearchMaxUses, req.Depth)
 	}
 
 	driverReq := &driver.Request{
@@ -235,6 +253,10 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 	}
 	if err := validatePromptProviderCompatibility(s.Providers, promptDef, resolved); err != nil {
 		return nil, err
+	}
+
+	if searchParams != nil {
+		searchParams.MaxUses = resolveWebSearchMaxUses(s.Providers.cfg.WebSearchMaxUses, resolved.Provider.WebSearchMaxUses, req.Depth)
 	}
 
 	driverReq := &driver.Request{

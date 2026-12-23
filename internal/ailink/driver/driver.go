@@ -81,11 +81,14 @@ type Usage struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
-// SearchParameters for xAI Live Search (request-level).
+// SearchParameters for live search (request-level).
 type SearchParameters struct {
 	Mode            string   `json:"mode,omitempty"`
 	ReturnCitations bool     `json:"return_citations,omitempty"`
 	Sources         []Source `json:"sources,omitempty"`
+	// MaxUses is an optional per-request server-side search budget (e.g. Anthropic
+	// web_search_20250305 max_uses). Omitted from xAI wire payloads.
+	MaxUses int `json:"-"`
 }
 
 // Source for search_parameters.sources.
