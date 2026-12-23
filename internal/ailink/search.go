@@ -201,16 +201,19 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		return nil, errors.New("empty response content")
 	}
 
+	outRaw := []byte(raw)
+	if resp.Partial {
+		outRaw = sanitizePartialRawJSON(outRaw, resp.Warnings)
+	}
+
 	parsed, err := decodeSearchResponse([]byte(raw))
 	if err != nil {
-		return nil, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
+		return nil, &RawResponseError{Err: err, Raw: json.RawMessage(outRaw)}
 	}
 
 	valErr := s.validateResponse(promptDef, []byte(raw))
-	outRaw := []byte(raw)
 	if resp.Partial {
 		applyPartialSearchSafeguards(parsed, resp.Warnings)
-		outRaw = sanitizePartialRawJSON(outRaw, resp.Warnings)
 	}
 
 	if valErr != nil {
@@ -406,15 +409,22 @@ func applyPartialSearchSafeguards(parsed *SearchResponse, warnings []string) {
 }
 
 // sanitizePartialRawJSON downgrades optimistic availability/risk verdicts
-// recursively inside a partial JSON payload and annotates the top-level object
-// with partial=true and any warnings so downstream raw-JSON consumers cannot
-// present a budget-capped search as a completed low-risk clearance.
+// recursively inside a partial JSON payload (matching keys case-insensitively
+// to match encoding/json decoding semantics) and annotates the top-level object
+// with canonical partial=true and warnings so downstream raw-JSON consumers
+// cannot present a budget-capped search as a completed low-risk clearance.
 func sanitizePartialRawJSON(raw []byte, warnings []string) []byte {
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
 		return raw
 	}
 	sanitizePartialMap(root)
+	// Remove any case-variant partial/warnings keys before writing canonical ones.
+	for k := range root {
+		if strings.EqualFold(k, "partial") || strings.EqualFold(k, "warnings") {
+			delete(root, k)
+		}
+	}
 	root["partial"] = true
 	if len(warnings) > 0 {
 		root["warnings"] = append([]string(nil), warnings...)
@@ -430,20 +440,28 @@ func sanitizePartialMap(m map[string]any) {
 	if m == nil {
 		return
 	}
-	if riskVal, ok := m["risk_level"]; ok {
-		if riskStr, ok := riskVal.(string); ok {
-			trimmed := strings.TrimSpace(riskStr)
-			if trimmed == "" || strings.EqualFold(trimmed, "low") {
-				m["risk_level"] = "unknown"
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
+		v := m[k]
+		switch {
+		case strings.EqualFold(k, "risk_level"):
+			if riskStr, ok := v.(string); ok {
+				trimmed := strings.TrimSpace(riskStr)
+				if trimmed == "" || strings.EqualFold(trimmed, "low") {
+					delete(m, k)
+					m["risk_level"] = "unknown"
+					continue
+				}
+			}
+		case strings.EqualFold(k, "likely_available"):
+			if avail, ok := v.(bool); ok && avail {
+				delete(m, k)
+				continue
 			}
 		}
-	}
-	if availVal, ok := m["likely_available"]; ok {
-		if avail, ok := availVal.(bool); ok && avail {
-			delete(m, "likely_available")
-		}
-	}
-	for _, v := range m {
 		sanitizePartialValue(v)
 	}
 }

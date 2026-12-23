@@ -698,3 +698,75 @@ func TestServicePartialSanitizationAcrossGenerateAndSchemaRecovery(t *testing.T)
 	require.Equal(t, "unknown", recoveredBulk.Items[0].RiskLevel)
 	require.Nil(t, recoveredBulk.Items[0].LikelyAvailable)
 }
+
+func TestServicePartialSanitizationCaseVariantsAndDecodeErrors(t *testing.T) {
+	catalog := schema.NewCatalog(filepath.Join("..", "..", "schemas"))
+
+	newSvc := func(promptDef *prompt.Prompt, resp *driver.Response) *Service {
+		drv := &recordingDriver{name: "anthropic", resp: resp}
+		providers := &Registry{cfg: Config{DefaultProvider: "p"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"p": {
+				Enabled:     true,
+				AIProvider:  "anthropic",
+				Models:      map[string]string{"default": "claude-sonnet-4-6"},
+				Credentials: []CredentialConfig{{APIKey: "k"}},
+			},
+		}
+		providers.drivers = map[string]driver.Driver{"p:p0": drv}
+		return &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}, Catalog: catalog}
+	}
+
+	// 1. Case-variant keys (Risk_Level / Likely_Available) are downgraded and canonicalized in Generate Raw.
+	genPrompt := &prompt.Prompt{
+		Config: prompt.Config{
+			Slug:           "brand-proposal",
+			SystemTemplate: "sys",
+			UserTemplate:   "usr {{name}}",
+			Tools:          []prompt.ToolConfig{{Type: "web_search"}},
+		},
+	}
+	genSvc := newSvc(genPrompt, &driver.Response{
+		Content: []content.ContentBlock{{
+			Type: content.ContentTypeText,
+			Text: `{"summary":"looks clear","Risk_Level":"low","Likely_Available":true}`,
+		}},
+		Partial:  true,
+		Warnings: []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+	})
+	genResp, err := genSvc.Generate(context.Background(), GenerateRequest{
+		PromptSlug: "brand-proposal",
+		Variables:  map[string]string{"name": "alpha"},
+		UseTools:   true,
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(genResp.Raw), `"partial":true`)
+	require.Contains(t, string(genResp.Raw), `"risk_level":"unknown"`)
+	require.NotContains(t, string(genResp.Raw), "Risk_Level")
+	require.NotContains(t, string(genResp.Raw), "Likely_Available")
+
+	// 2. Decode failure on partial Search response still sanitizes RawResponseError.Raw.
+	searchPrompt := &prompt.Prompt{
+		Config: prompt.Config{
+			Slug:           "name-availability",
+			SystemTemplate: "sys",
+			UserTemplate:   "usr {{name}}",
+			Tools:          []prompt.ToolConfig{{Type: "web_search"}},
+		},
+	}
+	searchSvc := newSvc(searchPrompt, &driver.Response{
+		Content: []content.ContentBlock{{
+			Type: content.ContentTypeText,
+			Text: `{"summary":"looks clear","confidence":"high","risk_level":"low","likely_available":true}`,
+		}},
+		Partial:  true,
+		Warnings: []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+	})
+	_, err = searchSvc.Search(context.Background(), SearchRequest{Name: "alpha", PromptSlug: "name-availability", UseTools: true})
+	require.Error(t, err)
+	var rawErr *RawResponseError
+	require.True(t, errors.As(err, &rawErr))
+	require.Contains(t, string(rawErr.Raw), `"partial":true`)
+	require.Contains(t, string(rawErr.Raw), `"risk_level":"unknown"`)
+	require.NotContains(t, string(rawErr.Raw), `"likely_available":true`)
+}
