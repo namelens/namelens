@@ -22,15 +22,43 @@ const (
 	deepWebSearchMaxUses = 10
 )
 
-func resolveWebSearchMaxUses(globalMax, providerMax int, depth string) int {
+func resolveWebSearchMaxUses(globalMax, providerMax, toolMax int, depth string) int {
 	if providerMax > 0 {
 		return providerMax
 	}
 	if globalMax > 0 {
 		return globalMax
 	}
+	if toolMax > 0 {
+		return toolMax
+	}
 	if strings.EqualFold(strings.TrimSpace(depth), "deep") {
 		return deepWebSearchMaxUses
+	}
+	return 0
+}
+
+func parseToolMaxUses(cfg map[string]any) int {
+	if len(cfg) == 0 {
+		return 0
+	}
+	v, ok := cfg["max_uses"]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case int:
+		if n > 0 {
+			return n
+		}
+	case int64:
+		if n > 0 {
+			return int(n)
+		}
+	case float64:
+		if n >= 1 {
+			return int(n)
+		}
 	}
 	return 0
 }
@@ -96,7 +124,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	}
 
 	if searchParams != nil {
-		searchParams.MaxUses = resolveWebSearchMaxUses(s.Providers.cfg.WebSearchMaxUses, resolved.Provider.WebSearchMaxUses, req.Depth)
+		searchParams.MaxUses = resolveWebSearchMaxUses(s.Providers.cfg.WebSearchMaxUses, resolved.Provider.WebSearchMaxUses, searchParams.MaxUses, req.Depth)
 	}
 
 	driverReq := &driver.Request{
@@ -185,6 +213,17 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		return parsed, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
 	}
 
+	if resp.Partial {
+		parsed.Partial = true
+		parsed.Warnings = append([]string(nil), resp.Warnings...)
+		if strings.TrimSpace(parsed.RiskLevel) == "" || strings.EqualFold(strings.TrimSpace(parsed.RiskLevel), "low") {
+			parsed.RiskLevel = "unknown"
+		}
+		if parsed.LikelyAvailable != nil && *parsed.LikelyAvailable {
+			parsed.LikelyAvailable = nil
+		}
+	}
+
 	if isRawCaptureEnabled(s.Providers.cfg, req.IncludeRaw) {
 		parsed.Raw = append(parsed.Raw[:0], raw...)
 		parsed.Raw = truncateJSONRaw(parsed.Raw, rawLimit(s.Providers.cfg))
@@ -256,7 +295,7 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 	}
 
 	if searchParams != nil {
-		searchParams.MaxUses = resolveWebSearchMaxUses(s.Providers.cfg.WebSearchMaxUses, resolved.Provider.WebSearchMaxUses, req.Depth)
+		searchParams.MaxUses = resolveWebSearchMaxUses(s.Providers.cfg.WebSearchMaxUses, resolved.Provider.WebSearchMaxUses, searchParams.MaxUses, req.Depth)
 	}
 
 	driverReq := &driver.Request{
@@ -337,7 +376,11 @@ func (s *Service) Generate(ctx context.Context, req GenerateRequest) (*GenerateR
 		return nil, &RawResponseError{Err: err, Raw: json.RawMessage(raw)}
 	}
 
-	response := &GenerateResponse{Raw: json.RawMessage(raw)}
+	response := &GenerateResponse{
+		Raw:      json.RawMessage(raw),
+		Partial:  resp.Partial,
+		Warnings: append([]string(nil), resp.Warnings...),
+	}
 	if isRawCaptureEnabled(s.Providers.cfg, req.IncludeRaw) {
 		response.Raw = truncateJSONRaw(response.Raw, rawLimit(s.Providers.cfg))
 	}
@@ -480,6 +523,9 @@ func buildSearchParams(tools []prompt.ToolConfig, enabled bool) *driver.SearchPa
 	for _, tool := range tools {
 		if srcType, ok := sourceMap[strings.ToLower(strings.TrimSpace(tool.Type))]; ok {
 			params.Sources = append(params.Sources, driver.Source{Type: srcType})
+			if srcType == "web" && params.MaxUses <= 0 {
+				params.MaxUses = parseToolMaxUses(tool.Config)
+			}
 		}
 	}
 	if len(params.Sources) == 0 {

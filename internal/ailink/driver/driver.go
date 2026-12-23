@@ -115,6 +115,8 @@ type Response struct {
 	FinishReason string
 	Usage        *Usage
 	ToolCalls    []ToolCall
+	Partial      bool
+	Warnings     []string
 }
 
 // ToolCall represents a tool invocation captured by the provider.

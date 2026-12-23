@@ -884,7 +884,11 @@ func runExpert(ctx context.Context, cfg *config.Config, store *store.Store, name
 		return nil, mapExpertError(err)
 	}
 
-	if useCache && store != nil && cacheTTL > 0 {
+	if response.Partial {
+		observability.CLILogger.Warn("Expert search returned partial results; skipping cache",
+			zap.String("name", name),
+			zap.Strings("warnings", response.Warnings))
+	} else if useCache && store != nil && cacheTTL > 0 {
 		raw := strings.TrimSpace(string(response.Raw))
 		if raw == "" {
 			payload, err := json.Marshal(response)
@@ -1033,7 +1037,10 @@ func runExpertBulk(ctx context.Context, cfg *config.Config, store *store.Store, 
 
 	out := bulkItemsToMap(bulk.Items)
 
-	if useCache && store != nil && cacheTTL > 0 {
+	if bulk.Partial {
+		observability.CLILogger.Warn("Expert bulk search returned partial results; skipping cache",
+			zap.Strings("warnings", bulk.Warnings))
+	} else if useCache && store != nil && cacheTTL > 0 {
 		raw := strings.TrimSpace(string(bulk.Raw))
 		if raw == "" {
 			payload, err := json.Marshal(bulk)
@@ -1133,7 +1140,11 @@ func runAnalysis(ctx context.Context, cfg *config.Config, store *store.Store, pr
 		return nil, mapExpertError(err)
 	}
 
-	if useCache && store != nil && cacheTTL > 0 {
+	if response.Partial {
+		observability.CLILogger.Warn("Expert analysis returned partial results; skipping cache",
+			zap.String("name", name),
+			zap.Strings("warnings", response.Warnings))
+	} else if useCache && store != nil && cacheTTL > 0 {
 		raw := strings.TrimSpace(string(response.Raw))
 		if raw != "" {
 			if err := store.SetExpertCache(ctx, name, cacheSlug, resolved.Model, resolved.BaseURL, depth, raw, cacheTTL); err != nil {

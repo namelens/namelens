@@ -23,6 +23,8 @@ type SearchResponse struct {
 	Insights        []string        `json:"insights,omitempty"`
 	Mentions        []SearchMention `json:"mentions,omitempty"`
 	Recommendations []string        `json:"recommendations,omitempty"`
+	Partial         bool            `json:"partial,omitempty"`
+	Warnings        []string        `json:"warnings,omitempty"`
 	Raw             json.RawMessage `json:"raw,omitempty"`
 }
 
@@ -57,5 +59,7 @@ type GenerateRequest struct {
 
 // GenerateResponse captures the raw JSON response from generation prompts.
 type GenerateResponse struct {
-	Raw json.RawMessage `json:"raw"`
+	Raw      json.RawMessage `json:"raw"`
+	Partial  bool            `json:"partial,omitempty"`
+	Warnings []string        `json:"warnings,omitempty"`
 }

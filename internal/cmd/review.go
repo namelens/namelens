@@ -112,7 +112,11 @@ func runReviewSearch(ctx context.Context, cfg *config.Config, store *corestore.S
 		}
 	}
 
-	if useCache && store != nil && cacheTTL > 0 {
+	if response.Partial {
+		observability.CLILogger.Warn("Expert review returned partial results; skipping cache",
+			zap.String("name", name),
+			zap.Strings("warnings", response.Warnings))
+	} else if useCache && store != nil && cacheTTL > 0 {
 		encoded := strings.TrimSpace(string(raw))
 		if encoded != "" {
 			if err := store.SetExpertCache(ctx, name, promptSlug, resolved.Model, resolved.BaseURL, depth, encoded, cacheTTL); err != nil {
@@ -196,7 +200,11 @@ func runReviewGenerate(ctx context.Context, cfg *config.Config, store *corestore
 	}
 
 	raw := response.Raw
-	if useCache && store != nil && cacheTTL > 0 {
+	if response.Partial {
+		observability.CLILogger.Warn("Expert review generate returned partial results; skipping cache",
+			zap.String("name", name),
+			zap.Strings("warnings", response.Warnings))
+	} else if useCache && store != nil && cacheTTL > 0 {
 		encoded := strings.TrimSpace(string(raw))
 		if encoded != "" {
 			if err := store.SetExpertCache(ctx, name, cacheSlug, resolved.Model, resolved.BaseURL, depth, encoded, cacheTTL); err != nil {

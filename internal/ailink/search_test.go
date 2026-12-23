@@ -18,6 +18,7 @@ import (
 type recordingDriver struct {
 	name        string
 	req         *driver.Request
+	resp        *driver.Response
 	hadDeadline bool
 	deadline    time.Time
 }
@@ -25,6 +26,9 @@ type recordingDriver struct {
 func (d *recordingDriver) Complete(ctx context.Context, req *driver.Request) (*driver.Response, error) {
 	d.req = req
 	d.deadline, d.hadDeadline = ctx.Deadline()
+	if d.resp != nil {
+		return d.resp, nil
+	}
 	return &driver.Response{Content: []content.ContentBlock{{Type: content.ContentTypeText, Text: `{"summary":"ok"}`}}}, nil
 }
 
@@ -501,16 +505,88 @@ func TestServiceSearchRequestTimeoutOverridesShorterConfigDefault(t *testing.T) 
 }
 
 func TestResolveWebSearchMaxUses(t *testing.T) {
-	if got := resolveWebSearchMaxUses(0, 0, "quick"); got != 0 {
+	if got := resolveWebSearchMaxUses(0, 0, 0, "quick"); got != 0 {
 		t.Fatalf("expected 0 for unset quick depth, got %d", got)
 	}
-	if got := resolveWebSearchMaxUses(0, 0, "deep"); got != deepWebSearchMaxUses {
+	if got := resolveWebSearchMaxUses(0, 0, 0, "deep"); got != deepWebSearchMaxUses {
 		t.Fatalf("expected %d for deep depth, got %d", deepWebSearchMaxUses, got)
 	}
-	if got := resolveWebSearchMaxUses(7, 0, "deep"); got != 7 {
+	if got := resolveWebSearchMaxUses(0, 0, 2, "deep"); got != 2 {
+		t.Fatalf("expected tool-level override 2, got %d", got)
+	}
+	if got := resolveWebSearchMaxUses(7, 0, 2, "deep"); got != 7 {
 		t.Fatalf("expected global override 7, got %d", got)
 	}
-	if got := resolveWebSearchMaxUses(7, 12, "quick"); got != 12 {
+	if got := resolveWebSearchMaxUses(7, 12, 2, "quick"); got != 12 {
 		t.Fatalf("expected provider override 12, got %d", got)
 	}
+
+	// Verify buildSearchParams preserves tool-level max_uses for both Search and Generate.
+	params := buildSearchParams([]prompt.ToolConfig{
+		{Type: "web_search", Config: map[string]any{"max_uses": 2}},
+	}, true)
+	if params == nil || params.MaxUses != 2 {
+		t.Fatalf("expected buildSearchParams to preserve tool max_uses=2, got %+v", params)
+	}
+}
+
+func TestServicePreservesToolMaxUsesAndDowngradesPartialResponses(t *testing.T) {
+	promptDef := &prompt.Prompt{
+		Config: prompt.Config{
+			Slug:           "name-availability",
+			SystemTemplate: "sys",
+			UserTemplate:   "usr {{name}}",
+			Tools: []prompt.ToolConfig{
+				{Type: "web_search", Config: map[string]any{"max_uses": 2}},
+			},
+		},
+	}
+
+	newSvc := func(resp *driver.Response) (*Service, *recordingDriver) {
+		drv := &recordingDriver{name: "anthropic", resp: resp}
+		providers := &Registry{cfg: Config{DefaultProvider: "p"}}
+		providers.cfg.Providers = map[string]ProviderInstanceConfig{
+			"p": {
+				Enabled:     true,
+				AIProvider:  "anthropic",
+				Models:      map[string]string{"default": "claude-sonnet-4-6"},
+				Credentials: []CredentialConfig{{APIKey: "k"}},
+			},
+		}
+		providers.drivers = map[string]driver.Driver{"p:p0": drv}
+		return &Service{Providers: providers, Registry: stubPromptRegistry{prompt: promptDef}}, drv
+	}
+
+	// Both Search and Generate must preserve prompt tool-level max_uses=2 even after clearing Tools.
+	svc, drv := newSvc(&driver.Response{
+		Content:  []content.ContentBlock{{Type: content.ContentTypeText, Text: `{"summary":"looks clear","risk_level":"low","likely_available":true}`}},
+		Partial:  true,
+		Warnings: []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+	})
+	searchResp, err := svc.Search(context.Background(), SearchRequest{Name: "test", PromptSlug: "name-availability", UseTools: true})
+	require.NoError(t, err)
+	require.NotNil(t, drv.req)
+	require.NotNil(t, drv.req.SearchParameters)
+	require.Equal(t, 2, drv.req.SearchParameters.MaxUses)
+	require.True(t, searchResp.Partial)
+	require.Len(t, searchResp.Warnings, 1)
+	require.Equal(t, "unknown", searchResp.RiskLevel)
+	require.Nil(t, searchResp.LikelyAvailable)
+
+	genSvc, genDrv := newSvc(&driver.Response{
+		Content:  []content.ContentBlock{{Type: content.ContentTypeText, Text: `{"summary":"ok"}`}},
+		Partial:  true,
+		Warnings: []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+	})
+	genResp, err := genSvc.Generate(context.Background(), GenerateRequest{
+		PromptSlug: "name-availability",
+		Variables:  map[string]string{"name": "test"},
+		UseTools:   true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, genDrv.req)
+	require.NotNil(t, genDrv.req.SearchParameters)
+	require.Equal(t, 2, genDrv.req.SearchParameters.MaxUses)
+	require.True(t, genResp.Partial)
+	require.Len(t, genResp.Warnings, 1)
 }

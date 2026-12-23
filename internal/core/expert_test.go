@@ -95,3 +95,30 @@ func TestExpertDigest_JSONOmitsRiskLevelWhenEmpty(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"name":"alpha","status":"error","notes":"boom"}`, string(encoded))
 }
+
+func TestNewExpertDigestPartialDowngradesLow(t *testing.T) {
+	d := NewExpertDigest("testname", nil, &ailink.SearchResponse{
+		Summary:   "partial findings",
+		RiskLevel: "low",
+		Partial:   true,
+		Warnings:  []string{"web_search partial: max_uses_exceeded after 1 grounded search(es)"},
+	}, nil)
+	if d == nil {
+		t.Fatal("expected non-nil digest")
+	}
+	if d.Status != "partial (risk: unknown)" {
+		t.Fatalf("expected status 'partial (risk: unknown)', got %q", d.Status)
+	}
+	if d.RiskLevel != "unknown" {
+		t.Fatalf("expected risk_level 'unknown', got %q", d.RiskLevel)
+	}
+
+	dHigh := NewExpertDigest("testname", nil, &ailink.SearchResponse{
+		Summary:   "conflict found",
+		RiskLevel: "high",
+		Partial:   true,
+	}, nil)
+	if dHigh.Status != "partial (risk: high)" || dHigh.RiskLevel != "high" {
+		t.Fatalf("expected partial high conflict preserved, got status=%q risk=%q", dHigh.Status, dHigh.RiskLevel)
+	}
+}

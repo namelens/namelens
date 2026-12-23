@@ -796,38 +796,90 @@ func TestClientWebSearchMaxUsesParameterization(t *testing.T) {
 	}
 }
 
-func TestClientAcceptsPartialWebSearchResultsOnSoftErrors(t *testing.T) {
-	for _, softCode := range []string{"max_uses_exceeded", "too_many_requests", "unavailable"} {
-		t.Run(softCode+"_after_hits", func(t *testing.T) {
-			resp, err := toDriverResponse(&messagesResponse{
-				StopReason: "end_turn",
-				Content: []responseContentBlock{
-					{Type: "server_tool_use"},
-					{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
-					{Type: "server_tool_use"},
-					{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"` + softCode + `"}`)},
-					{Type: "text", Text: `{"summary":"clear based on partial searches","risk_level":"low"}`},
-				},
-			})
-			require.NoError(t, err)
-			require.NotNil(t, resp)
-			require.Equal(t, `{"summary":"clear based on partial searches","risk_level":"low"}`, resp.Content[0].Text)
-		})
-	}
-
-	t.Run("max_uses_exceeded_after_empty_result", func(t *testing.T) {
+func TestClientAcceptsPartialWebSearchResultsOnMaxUsesExceeded(t *testing.T) {
+	t.Run("max_uses_exceeded_after_grounded_hits_sets_partial_and_warnings", func(t *testing.T) {
 		resp, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}`)},
+				{Type: "text", Text: `{"summary":"partial findings","risk_level":"medium"}`},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.True(t, resp.Partial)
+		require.Len(t, resp.Warnings, 1)
+		require.Contains(t, resp.Warnings[0], "max_uses_exceeded")
+		require.Equal(t, `{"summary":"partial findings","risk_level":"medium"}`, resp.Content[0].Text)
+	})
+
+	t.Run("max_uses_exceeded_after_empty_result_fails_closed", func(t *testing.T) {
+		_, err := toDriverResponse(&messagesResponse{
 			StopReason: "end_turn",
 			Content: []responseContentBlock{
 				{Type: "server_tool_use"},
 				{Type: "web_search_tool_result", Content: json.RawMessage(`[]`)},
 				{Type: "server_tool_use"},
 				{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}`)},
-				{Type: "text", Text: `{"summary":"no hits found for novel name","risk_level":"low"}`},
+				{Type: "text", Text: `{"summary":"no hits found","risk_level":"low"}`},
 			},
 		})
-		require.NoError(t, err)
-		require.NotNil(t, resp)
-		require.Equal(t, `{"summary":"no hits found for novel name","risk_level":"low"}`, resp.Content[0].Text)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "web_search tool failed: max_uses_exceeded")
 	})
+
+	t.Run("max_uses_exceeded_before_later_grounded_hits_fails_closed", func(t *testing.T) {
+		_, err := toDriverResponse(&messagesResponse{
+			StopReason: "end_turn",
+			Content: []responseContentBlock{
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}`)},
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
+				{Type: "text", Text: `{"summary":"later hit","risk_level":"medium"}`},
+			},
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "web_search tool failed: max_uses_exceeded")
+	})
+
+	for _, hardCode := range []string{"too_many_requests", "unavailable"} {
+		t.Run(hardCode+"_fails_closed_even_after_grounded_hits", func(t *testing.T) {
+			_, err := toDriverResponse(&messagesResponse{
+				StopReason: "end_turn",
+				Content: []responseContentBlock{
+					{Type: "server_tool_use"},
+					{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
+					{Type: "server_tool_use"},
+					{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"` + hardCode + `"}`)},
+					{Type: "text", Text: `{"summary":"partial findings","risk_level":"medium"}`},
+				},
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "web_search tool failed: "+hardCode)
+		})
+	}
+
+	for _, badText := range []string{"", "Plain prose without JSON."} {
+		t.Run("partial_requires_valid_post_tool_json", func(t *testing.T) {
+			contentBlocks := []responseContentBlock{
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`[{"type":"web_search_result","url":"https://example.com"}]`)},
+				{Type: "server_tool_use"},
+				{Type: "web_search_tool_result", Content: json.RawMessage(`{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}`)},
+			}
+			if badText != "" {
+				contentBlocks = append(contentBlocks, responseContentBlock{Type: "text", Text: badText})
+			}
+			_, err := toDriverResponse(&messagesResponse{
+				StopReason: "end_turn",
+				Content:    contentBlocks,
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "missing JSON payload in partial response")
+		})
+	}
 }
